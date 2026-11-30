@@ -7,6 +7,7 @@
 
 typedef struct { uint8_t type; uint32_t off; uint32_t val; int32_t imp; } reloc_t;
 typedef struct { const char *name; uint32_t off; } export_t;
+typedef struct { const char *name; uint32_t first_init, init_count, dependencies; } dso_t;
 
 // VFP / NEON register file: s0-s31 overlay d0-d15, q-registers are d pairs.
 typedef union { float s[64]; double d[32]; uint32_t w[64]; int32_t i[64]; uint64_t x[32];
@@ -121,6 +122,8 @@ extern const reloc_t RELOCS[];
 extern const char *const IMPORT_NAME[];
 extern void (*const IMPORT_FN[])(void);
 extern const export_t EXPORTS[];
+extern const uint32_t DSO_COUNT;
+extern const dso_t DSOS[];
 
 // ---- AAPCS (softfp) argument access for host implementations of imports ----
 // Integer/pointer argument words: r0-r3, then the stack. 64-bit values (double, long long) take an

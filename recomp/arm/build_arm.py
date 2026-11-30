@@ -10,7 +10,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import elf_arm
-from lift_arm import FuncLifter
+from lift_arm import FuncLifter, code_disasm
 
 CHUNK = 300
 # Guest addresses that must never be lifted as a function (e.g. huge data-only symbols).
@@ -22,49 +22,45 @@ class Program:
         self.image = image
         self.thumb = {}
         starts = {}
-        lo, hi = image.text
         for s, (e, th) in image.funcs.items():
-            if not (lo <= s < hi):
+            if not image.code_end(s):
                 continue
             starts[s] = e
             self.thumb[s] = th
         self.starts = starts
         self.split = set()
         self.finish()
+        self.original_starts = self.starts.copy()
+        self.original_sorted = self.sorted
         # Code addresses stored in data (relocated pointers): computed-goto tables, vtables, callbacks.
-        lo_, hi_ = image.text
         self.code_ptrs = set()
         for typ, off, name, val in image.relocs:
-            v = image.u32(off) if typ == elf_arm.R_ARM_RELATIVE else val
-            if v and lo_ <= (v & ~1) < hi_:
+            v = image.u32(off) + val if typ == elf_arm.R_ARM_RELATIVE else val
+            if v and image.code_end(v & ~1):
                 self.code_ptrs.add(v & ~1)
         # --stub NAME=VALUE (passed on as ANDWASM_STUBS): these functions just return VALUE in r0.
         self.wraps = set()
         wnames = {n for n in os.environ.get("ANDWASM_WRAPS", "").split(";") if n}
         if wnames:
-            st_ = image.elf.get_section_by_name(".symtab") or image.elf.get_section_by_name(".dynsym")
+            st_ = image.symtab or image.elf.get_section_by_name(".dynsym")
             for sym in st_.iter_symbols():
                 if sym.name in wnames and sym["st_value"]:
                     self.wraps.add(sym["st_value"] & ~1)
         self.stubs = {}
         want = dict(kv.split("=", 1) for kv in os.environ.get("ANDWASM_STUBS", "").split(";") if "=" in kv)
         if want:
-            st = image.elf.get_section_by_name(".symtab") or image.elf.get_section_by_name(".dynsym")
+            st = image.symtab or image.elf.get_section_by_name(".dynsym")
             for sym in st.iter_symbols():
                 if sym.name in want and sym["st_value"]:
                     self.stubs[sym["st_value"] & ~1] = int(want[sym.name], 0)
 
     def finish(self):
-        lo, hi = self.image.text
         srt = sorted(self.starts)
-        for a, b in zip(srt, srt[1:]):
-            if not self.starts[a] or self.starts[a] > b:
-                self.starts[a] = b
-        if srt and not self.starts[srt[-1]]:
-            self.starts[srt[-1]] = hi
-        for a in srt:
-            if self.starts[a] - a > MAX_FUNC:
-                self.starts[a] = a + MAX_FUNC
+        for i, a in enumerate(srt):
+            end = self.image.code_end(a)
+            if i + 1 < len(srt):
+                end = min(end, srt[i + 1])
+            self.starts[a] = min(self.starts[a] or end, end, a + MAX_FUNC)
         self.sorted = srt
 
     def covered(self, a):
@@ -72,17 +68,16 @@ class Program:
         return i >= 0 and self.sorted[i] <= a < self.starts[self.sorted[i]]
 
     def add_pointer_functions(self):
-        lo, hi = self.image.text
         cands = {v for v in self.image.init_array}
         for typ, off, name, val in self.image.relocs:
             if typ == elf_arm.R_ARM_RELATIVE:
-                cands.add(self.image.u32(off))
+                cands.add(self.image.u32(off) + val)
             elif val:
                 cands.add(val)
         new, inside = 0, 0
         for v in cands:
             t = v & ~1
-            if lo <= t < hi and t not in self.starts:
+            if self.image.code_end(t) and t not in self.starts:
                 if self.covered(t):
                     inside += 1
                     continue
@@ -96,14 +91,33 @@ class Program:
         """Direct branch/call targets that are not function starts become entries. A target inside another
         function (shared tails like libgcc's soft-float normalisation) splits it; the first part then falls
         through into the second as a tail call, with the condition flags carried in g_nzcv."""
-        lo, hi = self.image.text
         n = 0
+        boundaries = {}
         for t, th in targets:
-            if lo <= t < hi and t not in self.starts and self.image.kind_at(t) != "d":
+            mode = self.image.kind_at(t)
+            if self.image.code_end(t) and t not in self.starts and mode != "d" and (mode != "a" or t % 4 == 0):
                 if self.covered(t):
+                    # Resolve boundaries against the original function; a prior split
+                    # can cut away the branch used to skip the inline literal pool.
+                    j = bisect.bisect_right(self.original_sorted, t) - 1
+                    original = self.original_sorted[j] if j >= 0 else None
+                    if original is not None and t < self.original_starts[original]:
+                        start, end = original, self.original_starts[original]
+                    else:
+                        start = self.sorted[bisect.bisect_right(self.sorted, t) - 1]
+                        end = self.starts[start]
+                    if start not in boundaries:
+                        boundaries[start] = {
+                            insn.address
+                            for lo, hi, thumb in self.image.regions(start, end, self.thumb[start])
+                            for insn in code_disasm(self.image.read(lo, hi - lo), lo, thumb)
+                            if not isinstance(insn, tuple)
+                        }
+                    if t not in boundaries[start]:
+                        continue
                     self.split.add(t)
                 self.starts[t] = 0
-                self.thumb[t] = th
+                self.thumb[t] = mode == "t" if mode else th
                 n += 1
         self.finish()
         return n
@@ -130,6 +144,7 @@ class Program:
                 return f"F_{val & ~1:X}();"
             if not val:
                 return f"imp_{name}();"
+            t = val & ~1
         if t in self.starts:
             if t in self.split:
                 return f"g_nzcv=(n<<3)|(z<<2)|(c<<1)|v; g_lr0={'lr0' if tail else 'lr'}; F_{t:X}();"
@@ -142,16 +157,22 @@ class Program:
 _PROG = None
 
 
-def _init_worker(path, starts, thumb, split):
+def load_guest(path, symbols_path, libraries):
+    if not libraries:
+        return elf_arm.load(path, symbols_path=symbols_path)
+    return elf_arm.combine([elf_arm.load(p, symbols_path=s) for p, s in [(path, symbols_path), *libraries]])
+
+
+def _init_worker(path, symbols_path, libraries, starts, thumb, split):
     global _PROG
-    _PROG = Program(elf_arm.load(path))
+    _PROG = Program(load_guest(path, symbols_path, libraries))
     _PROG.starts = starts
     _PROG.thumb = thumb
     _PROG.split = split
     _PROG.sorted = sorted(starts)
 
 
-def lift_chunk(chunk):
+def lift_chunk(chunk, emit=True):
     prog = _PROG
     prog.missing = set()
     out, uns = [], []
@@ -174,7 +195,7 @@ def lift_chunk(chunk):
             continue
         out.append(fl.lift())
         uns += fl.unsupported
-    return "\n\n".join(out), uns, prog.missing
+    return "\n\n".join(out) if emit else "", uns, prog.missing
 
 
 def write_if_changed(path, text):
@@ -189,30 +210,66 @@ def write_if_changed(path, text):
 
 
 def lift_all(a, prog, write=True, only=None):
+    global _PROG
+    from itertools import repeat
+
     funcs = prog.sorted if only is None else sorted(only)
     chunks = [funcs[i:i + CHUNK] for i in range(0, len(funcs), CHUNK)]
     census = collections.Counter(); examples = {}; missing = set()
-    with ProcessPoolExecutor(initializer=_init_worker, initargs=(a.so, prog.starts, prog.thumb, prog.split)) as ex:
-        for n, (src, uns, miss) in enumerate(ex.map(lift_chunk, chunks)):
+
+    def collect(results):
+        for n, (src, uns, miss) in enumerate(results):
             if write:
                 write_if_changed(f"{a.out}/gen/f{n:03d}.c", '#include "rt.h"\n#include "funcs.h"\n\n' + src + "\n")
             for ip, mn, why in uns:
                 census[(mn, why)] += 1; examples.setdefault((mn, why), ip)
-            missing |= miss
+            missing.update(miss)
+
+    if len(chunks) < 4:
+        _PROG = prog
+        collect(lift_chunk(chunk, write) for chunk in chunks)
+    else:
+        workers = min(len(chunks), os.cpu_count() or 1, 12)
+        args = (a.so, a.symbols, a.library, prog.starts, prog.thumb, prog.split)
+        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=args) as ex:
+            collect(ex.map(lift_chunk, chunks, repeat(write)))
     return census, examples, missing, len(chunks)
+
+
+def write_plt_table(stream, img):
+    plt = sorted((addr, got) for addr, (_, _, got) in img.plt.items())
+    stream.write(f"const uint32_t PLT_COUNT={len(plt)};\n")
+    stream.write("const uint32_t PLT[][2]={" + (",".join(
+        f"{{0x{addr:X}u,0x{got:X}u}}" for addr, got in plt
+    ) or "{0,0}") + "};\n")
+
+def write_exidx_table(stream, img):
+    stream.write(f"const uint32_t EXIDX_COUNT={len(img.exidx)};\n")
+    stream.write("const uint32_t EXIDX[][4]={" + (",".join(
+        f"{{0x{lo:X}u,0x{hi:X}u,0x{addr:X}u,{count}u}}" for lo, hi, addr, count in img.exidx
+    ) or "{0,0,0,0}") + "};\n")
+
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("so"); ap.add_argument("out"); ap.add_argument("--name", default="libg")
+    ap.add_argument("--symbols", help="matching unstripped or separate debug ELF for ARM/Thumb and data mapping")
+    ap.add_argument("--library", action="append", default=[], nargs=2, metavar=("ELF", "SYMBOLS"),
+                    help="prelink an additional ARM guest library and its symbol ELF")
     ap.add_argument("--stub", action="append", default=[], help="SYMBOL=VALUE: replace a function with `return VALUE`")
     ap.add_argument("--wrap", action="append", default=[], help="SYMBOL: call host hook_<addr>() instead (it can call F_<addr>_orig)")
     a = ap.parse_args()
+    if a.library and (a.stub or a.wrap):
+        ap.error("--stub and --wrap require a single library")
     if a.wrap:
         os.environ["ANDWASM_WRAPS"] = ";".join(a.wrap)
     if a.stub:
         os.environ["ANDWASM_STUBS"] = ";".join(a.stub)   # worker processes read it too
-    img = elf_arm.load(a.so)
+    try:
+        img = load_guest(a.so, a.symbols, a.library)
+    except ValueError as e:
+        ap.error(str(e))
     prog = Program(img)
     prog.missing = set()
     ptrs, inside = prog.add_pointer_functions()
@@ -248,6 +305,12 @@ def main():
 
     with open(f"{a.out}/funcs.h", "w") as f:
         f.write("#pragma once\n" + "".join(f"void F_{s:X}(void);\n" for s in funcs))
+        if img.modules:
+            f.write("#ifdef UNITY_BUILD\n"
+                    "#define imp_eglGetProcAddress unity_imp_eglGetProcAddress\n"
+                    "#define imp_glTexImage2D unity_imp_glTexImage2D\n"
+                    "#define imp_glBufferData unity_imp_glBufferData\n"
+                    "#endif\n")
         f.write("".join(f"void F_{s:X}_orig(void);\n" for s in sorted(prog.wraps)))
         f.write("".join(f"void imp_{n}(void);\n" for n in img.imports))
 
@@ -259,15 +322,23 @@ def main():
         f.write(f"const uint32_t FUNC_COUNT={len(funcs)};\n")
         f.write("const uint32_t FUNC_ADDR[]={" + ",".join(f"0x{s:X}u" for s in funcs) + "};\n")
         f.write("void (*const FUNC_PTR[])(void)={" + ",".join(f"F_{s:X}" for s in funcs) + "};\n")
+        write_plt_table(f, img)
+        write_exidx_table(f, img)
         rel = []
         for typ, off, name, val in img.relocs:
-            if name is not None and name in imp_idx and val == 0:
+            if val == 0 and off in img.weak_relocs:
+                rel.append(f"{{{typ},0x{off:X}u,0,-2}}")
+            elif name is not None and name in imp_idx and val == 0:
                 rel.append(f"{{{typ},0x{off:X}u,0,{imp_idx[name]}}}")
             else:
                 rel.append(f"{{{typ},0x{off:X}u,0x{val:X}u,-1}}")
         f.write(f"const uint32_t RELOC_COUNT={len(rel)};\nconst reloc_t RELOCS[]={{" + ",".join(rel) + "};\n")
         f.write(f"const uint32_t INIT_COUNT={len(img.init_array)};\n")
         f.write("const uint32_t INIT_ARRAY[]={" + (",".join(f"0x{v:X}u" for v in img.init_array) or "0") + "};\n")
+        f.write(f"const uint32_t DSO_COUNT={len(img.modules)};\n")
+        f.write("const dso_t DSOS[]={" + (",".join(
+            f'{{"{name}",{first},{count},0x{deps:X}u}}' for name, first, count, deps in img.modules
+        ) or "{0}") + "};\n")
         f.write(f"const uint32_t IMPORT_COUNT={len(imports)};\n")
         f.write("const char *const IMPORT_NAME[]={" + ",".join(f'"{n}"' for n in imports) + "};\n")
         for n in imports:

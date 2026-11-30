@@ -17,6 +17,46 @@ _Thread_local uint32_t rt_ring[256];
 _Thread_local uint32_t rt_ring_i;
 static _Thread_local uint32_t tls_block;
 
+// ARM Advanced SIMD float32 reciprocal square root estimate uses the
+// midpoint of the normalized mantissa bin before rounding to 8 fraction bits.
+float rt_rsqrte(float x) {
+  if (isnan(x) || x < 0.0f && !isinf(x) && fpclassify(x) != FP_SUBNORMAL) return NAN;
+  if (x == 0.0f || fpclassify(x) == FP_SUBNORMAL) return copysignf(INFINITY, x);
+  if (isinf(x)) return x < 0.0f ? NAN : 0.0f;
+  int exp;
+  double mantissa = frexpf(x, &exp);
+  if (exp % 2) { mantissa *= 0.5; ++exp; }
+  double scale = mantissa < 0.5 ? 512.0 : 256.0;
+  double midpoint = (floor(mantissa * scale) + 0.5) / scale;
+  double estimate = floor(256.0 / sqrt(midpoint) + 0.5) / 256.0;
+  return ldexpf((float)estimate, -exp / 2);
+}
+
+float rt_rsqrts(float a, float b) {
+  if (fpclassify(a) == FP_SUBNORMAL) a = copysignf(0.0f, a);
+  if (fpclassify(b) == FP_SUBNORMAL) b = copysignf(0.0f, b);
+  if ((a == 0.0f && isinf(b)) || (b == 0.0f && isinf(a))) return 1.5f;
+  return (float)((3.0 - (double)a * b) * 0.5);
+}
+
+float rt_recpe(float x) {
+  if (isnan(x)) return x;
+  if (fpclassify(x) == FP_SUBNORMAL) x = copysignf(0.0f, x);
+  if (x == 0.0f || isinf(x)) return 1.0f / x;
+  int exponent;
+  double mantissa = frexpf(fabsf(x), &exponent);
+  double midpoint = (floor(mantissa * 512.0) + 0.5) / 512.0;
+  float estimate = (float)(floor(128.0 / midpoint + 0.5) / 128.0);
+  return copysignf(ldexpf(estimate, -exponent), x);
+}
+
+float rt_recps(float a, float b) {
+  if (fpclassify(a) == FP_SUBNORMAL) a = copysignf(0.0f, a);
+  if (fpclassify(b) == FP_SUBNORMAL) b = copysignf(0.0f, b);
+  if ((a == 0.0f && isinf(b)) || (b == 0.0f && isinf(a))) return 2.0f;
+  return (float)(2.0 - (double)a * b);
+}
+
 #define MAX_HOST_FNS 2048
 static uint32_t thunk_base, thunk_end;
 static void (*host_fns[MAX_HOST_FNS])(void);
@@ -66,26 +106,28 @@ static int find_func(uint32_t off) {
   return (lo < FUNC_COUNT && FUNC_ADDR[lo] == off) ? (int)lo : -1;
 }
 
-void rt_dispatch(uint32_t addr) {
-  uint32_t a = addr & ~1u, off = a - B;
-  if (off < IMAGE_SIZE) {
-    int i = find_func(off);
-    if (i >= 0) { FUNC_PTR[i](); return; }
-    fprintf(stderr, "dispatch to unknown code offset %x\n", off); dump_regs(); abort();
+extern const uint32_t PLT_COUNT, PLT[][2];
+
+static uint32_t resolve_plt(uint32_t addr) {
+  uint32_t off = (addr & ~1u) - B;
+  uint32_t lo = 0, hi = PLT_COUNT;
+  while (lo < hi) {
+    uint32_t mid = (lo + hi) / 2;
+    if (PLT[mid][0] < off) lo = mid + 1;
+    else hi = mid;
   }
-  if (a >= thunk_base && a < thunk_end) {
-    uint32_t idx = (a - thunk_base) / THUNK_STRIDE;
-    void (*fn)(void) = idx < IMPORT_COUNT ? IMPORT_FN[idx] : host_fns[idx - IMPORT_COUNT];
-    fn();
-    return;
-  }
-  fprintf(stderr, "dispatch to wild address %08x\n", addr); dump_regs(); abort();
+  return lo < PLT_COUNT && PLT[lo][0] == off ? M32(B + PLT[lo][1]) : addr;
 }
+
+void rt_dispatch(uint32_t addr) { rt_dispatch_fn(addr)(); }
 
 // An indirect PC write whose target is not a function entry but lies in the image is a return to a
 // caller's call site (its lifted C frame is our caller): just return. Real entries are tail calls.
 static void missing_fn(void) { fprintf(stderr, "dispatch to unknown code (tail)\n"); dump_regs(); abort(); }
+extern int rt_guest_poll_signals(void);
 rt_fn rt_dispatch_fn(uint32_t addr) {
+  rt_guest_poll_signals();
+  addr = resolve_plt(addr);
   uint32_t a = addr & ~1u, off = a - B;
   if (off < IMAGE_SIZE) {
     int i = find_func(off);
@@ -100,16 +142,15 @@ rt_fn rt_dispatch_fn(uint32_t addr) {
   return missing_fn;
 }
 rt_fn rt_tail_fn(uint32_t addr) {
+  addr = resolve_plt(addr);
   uint32_t off = (addr & ~1u) - B;
   if (off < IMAGE_SIZE && find_func(off) < 0) { g_unwind = addr; return 0; }
   if ((addr & ~1u) == 0xFFFFFFF0u) { g_unwind = addr; return 0; }   // return to a host rt_call (its fake lr)
   return rt_dispatch_fn(addr);
 }
 void rt_tail(uint32_t addr) {
-  uint32_t off = (addr & ~1u) - B;
-  if (off < IMAGE_SIZE && find_func(off) < 0) { g_unwind = addr; return; }
-  if ((addr & ~1u) == 0xFFFFFFF0u) { g_unwind = addr; return; }
-  rt_dispatch(addr);
+  rt_fn fn = rt_tail_fn(addr);
+  if (fn) fn();
 }
 
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -140,6 +181,8 @@ static uint64_t call_v(uint32_t fn, int argc, va_list ap) {
   g_r[13] = sp;
   g_r[14] = 0xFFFFFFF0u;       // fake return address: the callee's final PC write equals it -> C return
   rt_dispatch(fn);
+  if (g_unwind && g_unwind != 0xfffffff0u)
+    fprintf(stderr, "[rt] host call %x escaped to %x\n", fn - B, g_unwind - B);
   g_unwind = 0;                // a return aimed past the host call ends here
   uint64_t r = (uint64_t)g_r[0] | ((uint64_t)g_r[1] << 32);
   memcpy(g_r, saved, sizeof saved);
@@ -164,11 +207,12 @@ int rt_load(const uint8_t *image, uint32_t len) {
     const reloc_t *r = &RELOCS[i];
     uint32_t p = B + r->off, s;
     if (r->imp >= 0) {
-      s = hle_data_import(IMPORT_NAME[r->imp]);
+      const char *name = IMPORT_NAME[r->imp];
+      s = hle_data_import(name);
       if (!s) s = thunk_base + r->imp * THUNK_STRIDE;
-    } else s = B + r->val;
+    } else s = r->imp == -2 ? 0 : B + r->val;
     switch (r->type) {
-      case 23: W32(p, M32(p) + B); break;          // R_ARM_RELATIVE
+      case 23: W32(p, M32(p) + s); break;          // R_ARM_RELATIVE (+ prelinked DSO bias)
       case 2: W32(p, M32(p) + s); break;           // R_ARM_ABS32
       case 21: case 22: W32(p, s); break;          // GLOB_DAT / JUMP_SLOT
       case 3: W32(p, M32(p) + s - p); break;       // R_ARM_REL32
@@ -221,11 +265,112 @@ void rt_start_watchdog(void) {
   pthread_t t; pthread_create(&t, NULL, watchdog, NULL); pthread_detach(t);
 }
 
-void rt_run_init_array(void) {
-  for (uint32_t i = 0; i < INIT_COUNT; i++) {
-    if (getenv("INIT_TRACE") || i % 16 == 0) fprintf(stderr, "[init] %u/%u %x\n", i, INIT_COUNT, INIT_ARRAY[i]);
-    rt_call(B + INIT_ARRAY[i], 0);
+static void run_initializers(uint32_t first, uint32_t count) {
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t addr = INIT_ARRAY[first + i];
+    if (getenv("INIT_TRACE") || i % 16 == 0) fprintf(stderr, "[init] %u/%u %x\n", i, count, addr);
+    rt_call(B + addr, 0);
   }
+}
+
+static uint32_t initialized;
+static void init_dso(uint32_t id) {
+  uint32_t bit = 1u << id;
+  if (initialized & bit) return;
+  initialized |= bit;
+  const dso_t *dso = &DSOS[id];
+  for (uint32_t deps = dso->dependencies; deps; deps &= deps - 1)
+    init_dso(__builtin_ctz(deps));
+  fprintf(stderr, "[dl] initializing %s\n", dso->name);
+  run_initializers(dso->first_init, dso->init_count);
+}
+
+void rt_run_init_array(void) {
+  if (DSO_COUNT) init_dso(0);
+  else run_initializers(0, INIT_COUNT);
+}
+
+static _Thread_local const char *dl_error;
+#ifdef UNITY_BUILD
+enum { GLES_HANDLE = 0x100, EGL_HANDLE = 0x101, LIBC_HANDLE = 0x102 };
+extern void imp_getauxval(void);
+extern uint32_t unity_gles_proc(const char *name);
+extern uint32_t unity_egl_proc(const char *name);
+#endif
+
+void imp_dlopen(void) {
+  const char *path = ARGP(0);
+  if (!path) { RET(0xffffffffu); return; }
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+#ifdef UNITY_BUILD
+  if (!strcmp(base, "libc.so")) { RET(LIBC_HANDLE); return; }
+  if (!strcmp(base, "libEGL.so")) { RET(EGL_HANDLE); return; }
+  if (!strcmp(base, "libGLESv2.so") || !strcmp(base, "libGLESv3.so")) {
+    RET(GLES_HANDLE);
+    return;
+  }
+#endif
+  for (uint32_t i = 0; i < DSO_COUNT; i++)
+    if (!strcmp(base, DSOS[i].name)) {
+      init_dso(i);
+      RET(i + 1);
+      return;
+    }
+  fprintf(stderr, "[dl] library not prelinked: %s\n", path);
+  dl_error = "library not prelinked";
+  RET(0);
+}
+
+void imp_dlsym(void) {
+  uint32_t handle = ARG(0);
+  const char *name = ARGP(1);
+  uint32_t addr = 0;
+#ifdef UNITY_BUILD
+  if (handle == LIBC_HANDLE) {
+    if (!strcmp(name, "getauxval")) {
+      static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+      static uint32_t thunk;
+      pthread_mutex_lock(&lock);
+      if (!thunk) thunk = rt_host_fn(imp_getauxval);
+      addr = thunk;
+      pthread_mutex_unlock(&lock);
+    } else dl_error = "libc symbol not supported";
+    RET(addr);
+    return;
+  }
+  if (handle == GLES_HANDLE || handle == EGL_HANDLE) {
+    addr = handle == EGL_HANDLE ? unity_egl_proc(name) : unity_gles_proc(name);
+    if (!addr) dl_error = "graphics symbol not supported";
+    RET(addr);
+    return;
+  }
+#endif
+  if (handle && handle <= DSO_COUNT) {
+    char key[256];
+    int n = snprintf(key, sizeof key, "%s:%s", DSOS[handle - 1].name, name);
+    if (n >= 0 && n < sizeof key) addr = rt_export(key);
+  } else if (!handle || handle == 0xffffffffu) {
+    addr = rt_export(name);
+  }
+  if (!addr) dl_error = "symbol not found";
+  if (getenv("JNI_TRACE")) fprintf(stderr, "[dl] dlsym(%u,%s) -> %x\n", handle, name, addr);
+  RET(addr);
+}
+
+void imp_dlclose(void) {
+  uint32_t handle = ARG(0);
+#ifdef UNITY_BUILD
+  if (handle == GLES_HANDLE || handle == EGL_HANDLE || handle == LIBC_HANDLE) { RET(0); return; }
+#endif
+  if (handle == 0xffffffffu || (handle && handle <= DSO_COUNT)) { RET(0); return; }
+  dl_error = "invalid library handle";
+  RET(-1);
+}
+
+void imp_dlerror(void) {
+  RET((uintptr_t)dl_error);
+  dl_error = NULL;
 }
 
 // ---- setjmp / longjmp ----
@@ -240,6 +385,11 @@ jmp_buf *rt_setjmp_slot(uint32_t key) {
   if (slot < 0) slot = jb_next++ % MAX_JB;
   jbs[slot].key = key;
   memcpy(jbs[slot].r, g_r, sizeof g_r);
+  // Android's conservative collector scans the guest jump buffer itself.
+  // The host's private continuation cannot replace its guest register roots.
+  memcpy(P(key), &g_r[4], 8 * sizeof(uint32_t));
+  W32(key + 32, g_r[13]);
+  W32(key + 36, g_r[14]);
   for (int k = 16; k < 32; k++) jbs[slot].v.x[k / 2] = V.x[k / 2];   // d8-d15 are callee-saved
   return &jbs[slot].jb;
 }

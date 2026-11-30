@@ -21,6 +21,7 @@ SFT = {A.ARM_SFT_LSL: "LSL", A.ARM_SFT_LSR: "LSR", A.ARM_SFT_ASR: "ASR", A.ARM_S
        A.ARM_SFT_LSL_REG: "LSL", A.ARM_SFT_LSR_REG: "LSR", A.ARM_SFT_ASR_REG: "ASR", A.ARM_SFT_ROR_REG: "ROR"}
 SFT_REG = {A.ARM_SFT_LSL_REG, A.ARM_SFT_LSR_REG, A.ARM_SFT_ASR_REG, A.ARM_SFT_ROR_REG, A.ARM_SFT_RRX_REG}
 NAME_ALIAS = {"hint": "nop", "movs": "mov", "fconsts": "vmov", "fconstd": "vmov", "fmstat": "vmrs", "ldmia": "ldm", "stmia": "stm",
+              "fmdhr": "vmov", "fmdlr": "vmov", "fmrdh": "vmov", "fmrdl": "vmov",
               "fldmdbx": "vldmdb", "fstmdbx": "vstmdb", "fldmiax": "vldmia", "fstmiax": "vstmia"}
 
 TRACE_FUNCS = {int(x, 16) for x in os.environ.get("TRACE_FUNCS", "").split(",") if x}
@@ -47,6 +48,67 @@ def disasm(code, addr, thumb):
         if pos < len(code):
             out.append(("bad", addr + pos)); pos += step
     return out
+
+
+def code_disasm(code, addr, thumb):
+    """Restart at a definite branch destination after an inline literal pool."""
+    end = addr + len(code)
+    pos = addr
+    while pos < end:
+        block = disasm(code[pos - addr:], pos, thumb)
+        entries = {i.address for i in block if not isinstance(i, tuple)}
+        literals = set()
+        if thumb:
+            for insn in block:
+                if isinstance(insn, tuple) or insn.insn_name() != "ldr" or len(insn.operands) != 2:
+                    continue
+                op = insn.operands[1]
+                if op.type == A.ARM_OP_MEM and op.mem.base == A.ARM_REG_PC and not op.mem.index:
+                    literal = ((insn.address + 4) & ~3) + op.mem.disp
+                    literals.update((literal, literal + 2))
+        for n, i in enumerate(block):
+            if thumb and not isinstance(i, tuple) and i.insn_name() in ("tbb", "tbh"):
+                mem = i.operands[0].mem
+                if mem.base == A.ARM_REG_PC:
+                    for cmp in reversed(block[max(0, n - 7):n]):
+                        if isinstance(cmp, tuple):
+                            break
+                        ops = cmp.operands
+                        if (cmp.insn_name() == "cmp" and len(ops) == 2 and
+                                ops[0].reg == mem.index and ops[1].type == A.ARM_OP_IMM):
+                            count = ops[1].imm + 1
+                            base = i.address + 4
+                            width = 1 if i.insn_name() == "tbb" else 2
+                            stop = base + count * width
+                            if 0 < count <= 256 and stop < end:
+                                targets = [base + 2 * int.from_bytes(
+                                    code[k - addr:k - addr + width], "little")
+                                    for k in range(base, stop, width)]
+                                if all(stop <= t < end for t in targets):
+                                    yield from block[:n + 1]
+                                    pos = (stop + 1) & ~1
+                                    break
+                            break
+                    if pos > i.address:
+                        break
+            if isinstance(i, tuple) or i.address in literals or i.insn_name() not in ("b", "cbz", "cbnz"):
+                continue
+            target = i.operands[-1].imm
+            # Do not redirect a Thumb decoder into the second halfword of a
+            # call because a conditional branch was misread from literal data.
+            if thumb and target not in entries and i.cc not in (0, 15):
+                if any(not isinstance(prev, tuple) and prev.address == target - 2 and
+                       prev.insn_name() in ("bl", "blx") for prev in block):
+                    continue
+            if i.address + i.size < target < end and target not in entries:
+                yield from block[:n + 1]
+                start = i.address + i.size
+                yield from disasm(code[start - addr:target - addr], start, thumb)
+                pos = target
+                break
+        else:
+            yield from block
+            return
 
 
 def vreg(name):
@@ -78,6 +140,12 @@ class FuncLifter:
             return f"(B+0x{self.pcv(i, align):X}u)"
         if n not in CORE:
             raise Unsupported(f"reg {n}")
+        return n
+
+    def rdest(self, i, reg):
+        n = self.rn(i, reg)
+        if n not in CORE:
+            raise Unsupported(f"invalid register destination {n}")
         return n
 
     def shifted(self, i, o, base, carry):
@@ -181,11 +249,12 @@ class FuncLifter:
         p = self.p
         insns = []          # (insn, thumb)
         for lo, hi, th in p.image.regions(self.start, self.end, self.thumb):
-            for x in disasm(p.image.read(lo, hi - lo), lo, th):
+            for x in code_disasm(p.image.read(lo, hi - lo), lo, th):
                 insns.append((x, th))
         self.addrs = {x.address for x, _ in insns if not isinstance(x, tuple)}
         targets = set()
         self.tables = {}    # address of table jump -> list of targets
+        self.data_pools = set()
         for n, (x, th) in enumerate(insns):
             if isinstance(x, tuple):
                 continue
@@ -201,6 +270,29 @@ class FuncLifter:
                 if tt:
                     self.tables[x.address] = tt
                     targets |= tt
+            elif nm == "bx" and not th and n >= 4:
+                # Compiler-rt's ARM divide helper indexes an unrolled loop:
+                # ADR jump, end; SUB jump,index,LSL#2; SUB jump,index,LSL#3;
+                # MOV quotient,#0; BX jump. The CLZ difference is 0..31.
+                setup = [insns[k][0] for k in range(n - 4, n)]
+                if any(isinstance(y, tuple) for y in setup):
+                    continue
+                a, b, c, d = setup
+                if [y.insn_name() for y in setup] != ["add", "sub", "sub", "mov"]:
+                    continue
+                if any(len(y.operands) != 3 for y in (a, b, c)) or any(y.cc not in (0, 15) for y in setup):
+                    continue
+                reg = x.operands[0].reg
+                ao, bo, co = a.operands, b.operands, c.operands
+                if (ao[0].reg != reg or self.rn(a, ao[1].reg) != "pc" or ao[2].type != A.ARM_OP_IMM
+                        or any(o[0].reg != reg or o[1].reg != reg or o[2].type != A.ARM_OP_REG for o in (bo, co))
+                        or bo[2].reg != co[2].reg or (bo[2].shift.type, co[2].shift.type) != (A.ARM_SFT_LSL,) * 2
+                        or (bo[2].shift.value, co[2].shift.value) != (2, 3)):
+                    continue
+                end = self.pcv(a) + ao[2].imm
+                tt = {end - 12 * step for step in range(32)} & self.addrs
+                self.tables[x.address] = tt
+                targets |= tt
         self.scan_code_pointers(insns)
         jt = set()
         for v in self.tables.values():
@@ -254,6 +346,8 @@ class FuncLifter:
         lit = {}
         def cand(v):
             t, th = v & ~1, bool(v & 1)
+            if t in self.data_pools:
+                return
             k = img.kind_at(t)
             if lo <= t < hi and k == ("t" if th else "a") and t not in p.starts:
                 p.missing.add((t, th))
@@ -324,6 +418,60 @@ class FuncLifter:
             sh = ops[2].shift.value if ops[2].shift.type == A.ARM_SFT_LSL else 0
             base = self.pcv(x)
             return {base + (k << sh) for k in range(cnt) if base + (k << sh) in self.addrs}
+        if nm == "add" and len(ops) == 3 and all(o.type == A.ARM_OP_REG for o in ops):
+            base_reg, offset_reg = ops[1].reg, ops[2].reg
+            base = index = count = None
+            # Optimized guest code may schedule a dozen or more floating-point
+            # operations between the switch guard, table load and computed branch.
+            window = insns[max(0, n - 48):n]
+            for y, _ in reversed(window):
+                if not isinstance(y, tuple) and y.insn_name() == "b" and y.cc not in (0, 15):
+                    continue
+                if isinstance(y, tuple) or y.cc not in (0, 15):
+                    break
+                if base is not None and y.insn_name() in ("b", "bx", "pop"):
+                    break
+                yo = y.operands
+                if y.insn_name() == "ldr" and len(yo) == 2 and yo[0].reg == offset_reg and yo[1].type == A.ARM_OP_MEM:
+                    mem = yo[1].mem
+                    if mem.base != base_reg or mem.disp or yo[1].shift.type != A.ARM_SFT_LSL or yo[1].shift.value != 2:
+                        break
+                    index = mem.index
+                elif index and y.insn_name() == "mov" and len(yo) == 2 and (
+                        yo[0].type == yo[1].type == A.ARM_OP_REG and
+                        yo[0].reg == index and not yo[1].shift.type):
+                    index = yo[1].reg
+                elif index and y.insn_name() == "add" and len(yo) == 3 and yo[0].reg == base_reg and self.rn(y, yo[1].reg) == "pc" and yo[2].type == A.ARM_OP_IMM:
+                    base = self.pcv(y, True) + yo[2].imm
+                elif base is not None and y.insn_name() == "and" and len(yo) == 3 and yo[0].reg == index and yo[2].type == A.ARM_OP_IMM:
+                    mask = yo[2].imm
+                    if 0 < mask < 256 and not (mask & (mask + 1)):
+                        count = mask + 1
+                    break
+                elif base is not None and y.insn_name() == "cmp" and len(yo) == 2 and yo[0].reg == index and yo[1].type == A.ARM_OP_IMM:
+                    if 0 <= yo[1].imm < 256:
+                        count = yo[1].imm + 1
+                    break
+            if count is None and base is not None:
+                # An out-of-line switch block can be reached by a guarded BLS
+                # rather than having its CMP immediately before the table.
+                entry = next(y.address for y, _ in reversed(window)
+                             if not isinstance(y, tuple) and y.insn_name() == "add" and
+                             len(y.operands) == 3 and y.operands[0].reg == base_reg and
+                             self.rn(y, y.operands[1].reg) == "pc")
+                for j, (branch, _) in enumerate(insns[:n]):
+                    if (not isinstance(branch, tuple) and branch.insn_name() == "b" and branch.cc == 10
+                            and branch.operands[0].imm == entry):
+                        count = self.table_count(insns, j, index)
+                        if count is not None and 1 <= count <= 256:
+                            break
+                        count = None
+            if count is not None:
+                dst = {((base + img.u32(base + 4 * k)) & 0xffffffff) for k in range(count)}
+                if base >= x.address + 4 and all(
+                        t in self.addrs and not base <= t < base + 4 * count for t in dst):
+                    self.data_pools.add(base)
+                    return dst
         if nm == "ldr" and len(ops) == 2 and ops[1].type == A.ARM_OP_MEM and self.rn(x, ops[1].mem.base) == "pc" \
                 and ops[1].mem.index:
             cnt = self.table_count(insns, n, ops[1].mem.index)
@@ -391,7 +539,7 @@ class FuncLifter:
                 return f"{pre} t2={e}; n=t2>>31; z=t2==0; {self.wreg(i, ops[0].reg, 't2')}"
             return self.wreg(i, ops[0].reg, e)
         if nm == "movt":
-            d = self.rget(i, ops[0].reg)
+            d = self.rdest(i, ops[0].reg)
             return f"{d}=({d}&0xFFFFu)|(0x{ops[1].imm & 0xFFFF:X}u<<16);"
         if nm == "adr":
             return self.wreg(i, ops[0].reg, f"B+0x{(self.pcv(i, True) + ops[1].imm) & 0xFFFFFFFF:X}u")
@@ -434,7 +582,7 @@ class FuncLifter:
                 return f"t2={e}; n=t2>>31; z=t2==0; {self.wreg(i, ops[0].reg, 't2')}"
             return self.wreg(i, ops[0].reg, e)
         if nm in ("umull", "smull", "umlal", "smlal"):
-            lo, hi = self.rget(i, ops[0].reg), self.rget(i, ops[1].reg)
+            lo, hi = self.rdest(i, ops[0].reg), self.rdest(i, ops[1].reg)
             a, b = self.rget(i, ops[2].reg), self.rget(i, ops[3].reg)
             if nm[0] == "u":
                 prod = f"(uint64_t){a}*(uint64_t){b}"
@@ -495,11 +643,11 @@ class FuncLifter:
                 return self.wreg(i, ops[0].reg, f"(({a}>>{lsb})&0x{mask:X}u)")
             return self.wreg(i, ops[0].reg, f"(uint32_t)((int32_t)({a}<<{32 - lsb - w})>>{32 - w})")
         if nm == "bfi":
-            d, a, lsb, w = self.rget(i, ops[0].reg), self.rget(i, ops[1].reg), ops[2].imm, ops[3].imm
+            d, a, lsb, w = self.rdest(i, ops[0].reg), self.rget(i, ops[1].reg), ops[2].imm, ops[3].imm
             mask = ((1 << w) - 1) << lsb
             return f"{d}=({d}&0x{~mask & 0xFFFFFFFF:X}u)|(({a}<<{lsb})&0x{mask:X}u);"
         if nm == "bfc":
-            d, lsb, w = self.rget(i, ops[0].reg), ops[1].imm, ops[2].imm
+            d, lsb, w = self.rdest(i, ops[0].reg), ops[1].imm, ops[2].imm
             mask = ((1 << w) - 1) << lsb
             return f"{d}&=0x{~mask & 0xFFFFFFFF:X}u;"
         if nm in ("usat", "ssat"):
@@ -517,7 +665,7 @@ class FuncLifter:
                 return self.wreg(i, ops[0].reg, f"(({a}&0xFFFFu)|(({b})&0xFFFF0000u))")
             return self.wreg(i, ops[0].reg, f"(({a}&0xFFFF0000u)|(({b})&0xFFFFu))")
         if nm == "umaal":
-            lo, hi = self.rget(i, ops[0].reg), self.rget(i, ops[1].reg)
+            lo, hi = self.rdest(i, ops[0].reg), self.rdest(i, ops[1].reg)
             a, b = self.rget(i, ops[2].reg), self.rget(i, ops[3].reg)
             return f"q0=(uint64_t){a}*(uint64_t){b}+(uint64_t){lo}+(uint64_t){hi}; {lo}=(uint32_t)q0; {hi}=(uint32_t)(q0>>32);"
 
@@ -627,10 +775,9 @@ class FuncLifter:
             mo = next(o for o in ops if o.type == A.ARM_OP_MEM)
             extra = ops[-1] if ops[-1].type != A.ARM_OP_MEM else None
             post = i.post_index or (extra is not None and ops.index(extra) > ops.index(mo))
-            basen = self.rn(i, mo.mem.base)
             if post:
                 addr = "t1"
-                b = self.rget(i, mo.mem.base)
+                b = self.rdest(i, mo.mem.base)
                 if extra.type == A.ARM_OP_IMM:
                     off = extra.imm
                     neg = extra.subtracted or off < 0
@@ -642,7 +789,7 @@ class FuncLifter:
                 pre_ = f"t1={b};"
             else:
                 pre_ = f"t1={self.maddr(i, mo)};"
-                upd = f"{self.rget(i, mo.mem.base)}=t1;" if i.writeback and basen != "pc" else ""
+                upd = f"{self.rdest(i, mo.mem.base)}=t1;" if i.writeback else ""
             n_ = len([o for o in ops if o.type == A.ARM_OP_REG])
             if nm in ("ldrd", "strd"):
                 r1, r2 = regs[0], regs[1]
@@ -680,7 +827,7 @@ class FuncLifter:
                 mode = "db" if nm == "push" else "ia"
                 load = nm == "pop"
             else:
-                base = self.rget(i, ops[0].reg)
+                base = self.rdest(i, ops[0].reg)
                 regs = [self.rn(i, o.reg) for o in ops[1:]]
                 wb = i.writeback
                 mode = nm[3:] or "ia"
@@ -723,7 +870,7 @@ class FuncLifter:
                 mode = "db" if nm == "vpush" else "ia"
                 load = nm == "vpop"
             else:
-                base = self.rget(i, ops[0].reg)
+                base = self.rdest(i, ops[0].reg)
                 rl, wb = ops[1:], i.writeback
                 mode = nm[-2:] if nm[-2:] in ("ia", "db") else "ia"
                 load = nm.startswith("vld")
@@ -749,14 +896,14 @@ class FuncLifter:
         return None
 
     def vldn(self, i, nm, ops):
-        """VLDn/VSTn (n=2..4), whole registers: memory holds n-element structures, member m of every
-        structure lives in the m-th register group (one or two d registers per member)."""
-        if any(getattr(o, "vector_index", -1) != -1 for o in ops if o.type == A.ARM_OP_REG):
-            raise Unsupported(f"{nm} lane")
+        """VLDn/VSTn (n=2..4): interleaved structures, lane or replicated loads."""
+        reg_ops = [o for o in ops if o.type == A.ARM_OP_REG and vreg(i.reg_name(o.reg))]
+        lanes = [o.neon_lane if o.neon_lane >= 0 else o.vector_index for o in reg_ops]
+        replicate = nm.startswith("vld") and "[]" in i.op_str.partition("}")[0]
         nst = int(nm[3])
         dt = i.mnemonic.split(".")[1] if "." in i.mnemonic else "8"
         esz = int(dt.lstrip("iusf") or 8)
-        regs = [vreg(i.reg_name(o.reg)) for o in ops if o.type == A.ARM_OP_REG and vreg(i.reg_name(o.reg))]
+        regs = [vreg(i.reg_name(o.reg)) for o in reg_ops]
         ds = []
         for k, num in regs:
             ds += [2 * num, 2 * num + 1] if k == "q" else [num]
@@ -769,15 +916,28 @@ class FuncLifter:
         mm = {8: "M8", 16: "M16", 32: "M32"}[esz]
         ww = {8: "W8", 16: "W16", 32: "W32"}[esz]
         mo = next(o for o in ops if o.type == A.ARM_OP_MEM)
-        b = self.rget(i, mo.mem.base)
+        b = self.rdest(i, mo.mem.base)
         out = [f"t1={b};"]
-        for st in range(count):
-            for m in range(nst):
-                d = ds[m * per + st // lanes_per_d]
-                el = f"V.{arr}[{d * lanes_per_d + st % lanes_per_d}]"
-                addr = f"t1+{(st * nst + m) * (esz // 8)}"
-                out.append(f"{el}={mm}({addr});" if nm.startswith("vld") else f"{ww}({addr},{el});")
-        size = count * nst * (esz // 8)
+        if replicate or any(lane >= 0 for lane in lanes):
+            if len(ds) != nst or (not replicate and any(lane < 0 or lane >= lanes_per_d for lane in lanes)):
+                raise Unsupported(f"{nm} lane registers")
+            for m, d in enumerate(ds):
+                addr = f"t1+{m * (esz // 8)}"
+                if replicate:
+                    repeat = ((1 << 64) - 1) // ((1 << esz) - 1)
+                    out.append(f"V.x[{d}]=(uint64_t){mm}({addr})*0x{repeat:X}ull;")
+                else:
+                    el = f"V.{arr}[{d * lanes_per_d + lanes[m]}]"
+                    out.append(f"{el}={mm}({addr});" if nm.startswith("vld") else f"{ww}({addr},{el});")
+            size = nst * (esz // 8)
+        else:
+            for st in range(count):
+                for m in range(nst):
+                    d = ds[m * per + st // lanes_per_d]
+                    el = f"V.{arr}[{d * lanes_per_d + st % lanes_per_d}]"
+                    addr = f"t1+{(st * nst + m) * (esz // 8)}"
+                    out.append(f"{el}={mm}({addr});" if nm.startswith("vld") else f"{ww}({addr},{el});")
+            size = count * nst * (esz // 8)
         extra = ops[-1] if ops[-1].type == A.ARM_OP_REG and not vreg(i.reg_name(ops[-1].reg)) else None
         if extra is not None:
             out.append(f"{b}+={self.rget(i, extra.reg)};")
@@ -788,12 +948,15 @@ class FuncLifter:
     def vld1(self, i, nm, ops):
         regs = [vreg(i.reg_name(o.reg)) for o in ops if o.type == A.ARM_OP_REG and vreg(i.reg_name(o.reg))]
         mo = next(o for o in ops if o.type == A.ARM_OP_MEM)
-        if any(getattr(o, "vector_index", -1) != -1 for o in ops if o.type == A.ARM_OP_REG):
-            # single lane: vld1.32 {d0[1]}, [r0]
-            lane_op = next(o for o in ops if o.type == A.ARM_OP_REG and getattr(o, "vector_index", -1) != -1)
-            k, num = vreg(i.reg_name(lane_op.reg))
+        def lane(op):
+            index = getattr(op, "neon_lane", -1)
+            return index if index >= 0 else getattr(op, "vector_index", -1)
+
+        lane_op = next((o for o in ops if o.type == A.ARM_OP_REG and lane(o) >= 0), None)
+        if lane_op is not None:
+            _, num = vreg(i.reg_name(lane_op.reg))
             esz = int(i.mnemonic.split(".")[1]) if "." in i.mnemonic else 32
-            idx = lane_op.vector_index
+            idx = lane(lane_op)
             arr = {8: ("b", 8), 16: ("h", 4), 32: ("w", 2)}[esz]
             el = f"V.{arr[0]}[{num * arr[1] + idx}]"
             mm = {8: "M8", 16: "M16", 32: "M32"}[esz]
@@ -801,6 +964,15 @@ class FuncLifter:
             s = f"t1={self.rget(i, mo.mem.base)};"
             s += f" {el}={mm}(t1);" if nm == "vld1" else f" {ww}(t1,{el});"
             size = esz // 8
+        elif nm == "vld1" and "[]" in i.op_str.partition("}")[0]:
+            esz = int(i.mnemonic.split(".")[1])
+            size = esz // 8
+            load = {8: "M8", 16: "M16", 32: "M32"}[esz]
+            repeat = {8: 0x0101010101010101, 16: 0x0001000100010001, 32: 0x0000000100000001}[esz]
+            s = f"t1={self.rget(i, mo.mem.base)}; q0=(uint64_t){load}(t1)*0x{repeat:X}ull;"
+            for kind, num in regs:
+                for d in ([2 * num, 2 * num + 1] if kind == "q" else [num]):
+                    s += f" V.x[{d}]=q0;"
         else:
             ds = []
             for k, num in regs:
@@ -809,7 +981,7 @@ class FuncLifter:
             for n_, d in enumerate(ds):
                 s += f" V.x[{d}]=M64(t1+{8 * n_});" if nm == "vld1" else f" W64(t1+{8 * n_},V.x[{d}]);"
             size = 8 * len(ds)
-        b = self.rget(i, mo.mem.base)
+        b = self.rdest(i, mo.mem.base)
         extra = ops[-1] if ops[-1].type == A.ARM_OP_REG and ops[-1] is not mo and not vreg(i.reg_name(ops[-1].reg)) else None
         if extra is not None:
             s += f" {b}+={self.rget(i, extra.reg)};"
@@ -911,7 +1083,7 @@ class FuncLifter:
 
         scalar = all(r is None or r[0] in ("s", "d", "r") for r in regs) and not any(r and r[0] == "q" for r in regs)
         is_f64 = any(r and r[0] == "d" for r in regs) and (not dts or dts[0] == "f64")
-        NEON_ONLY = ("vorr", "vand", "veor", "vbic", "vorn", "vbsl", "vbit", "vbif", "vmvn", "vtbl", "vtbx", "vpadd",
+        NEON_ONLY = ("vorr", "vand", "veor", "vbic", "vorn", "vbsl", "vbit", "vbif", "vmvn", "vtbl", "vtbx", "vpadd", "vpmin", "vpmax",
                      "vceq", "vcgt", "vcge", "vclt", "vcle", "vtst", "vshl", "vext", "vdup", "vmovl", "vmovn", "vzip", "vuzp", "vtrn", "vswp", "vrev64", "vrev32")
         vec = nm in NEON_ONLY or any(r and r[0] == "q" for r in regs) or (any(r and r[0] == "d" for r in regs) and dts and dts[0] != "f64"
                                                      and nm not in ("vcvt", "vcvtr"))
@@ -1033,9 +1205,9 @@ class FuncLifter:
         if r0 is None or r0[0] not in ("d", "q"):
             raise Unsupported(f"neon {nm} {i.op_str}")
         _, cnt = lanes(r0)
-        tty = "double" if (isf and esz == 64) else ("float" if isf else uty)
 
         def emit(expr_k, f=isf):
+            tty = ("double" if esz == 64 else "float") if f else uty
             body = " ".join(f"T[{k}]=({expr_k(k)});" for k in range(cnt))
             store = " ".join(f"{el(r0, k, f)}=T[{k}];" for k in range(cnt))
             return f"{{ {tty} T[{cnt}]; {body} {store} }}"
@@ -1043,6 +1215,18 @@ class FuncLifter:
         three = len(ops) == 3 and regs[1] and regs[2]
         a_ = regs[1] if three else (regs[0] if len(ops) == 2 else None)
         b_ = regs[2] if three else (regs[1] if len(ops) == 2 else None)
+        if dt == "f32" and nm == "vrecpe" and len(regs) == 2 and regs[1]:
+            return "{ extern float rt_recpe(float); " + emit(lambda k: f"rt_recpe({el(regs[1], k, True)})") + " }"
+        if dt == "f32" and nm == "vrecps" and three:
+            return "{ extern float rt_recps(float, float); " + emit(lambda k: f"rt_recps({el(a_, k, True)},{el(b_, k, True)})") + " }"
+
+        if dt == "f32" and nm in ("vrsqrte", "vrsqrts"):
+            pair = len(regs) == (2 if nm == "vrsqrte" else 3)
+            if not pair or any(r is None or r[0] != r0[0] for r in regs):
+                raise Unsupported(f"neon {nm}: invalid registers")
+            if nm == "vrsqrte":
+                return "{ extern float rt_rsqrte(float); " + emit(lambda k: f"rt_rsqrte({el(regs[1], k, True)})") + " }"
+            return "{ extern float rt_rsqrts(float, float); " + emit(lambda k: f"rt_rsqrts({el(regs[1], k, True)},{el(regs[2], k, True)})") + " }"
 
         if nm in ("vadd", "vsub", "vmul") and three or (nm in ("vadd", "vsub", "vmul") and len(ops) == 2):
             op = {"vadd": "+", "vsub": "-", "vmul": "*"}[nm]
@@ -1060,10 +1244,7 @@ class FuncLifter:
                 sc = f"V.{farr if isf else arr}[{sn * (64 // esz) + si}]"
                 return emit(lambda k: f"{el(r0, k, isf)}{op}{el(regs[1], k, isf)}*{sc}")
             return emit(lambda k: f"{el(r0, k, isf)}{op}{el(regs[1], k, isf)}*{el(regs[2], k, isf)}")
-        if nm in ("vand", "vorr", "veor", "vbic", "vorn"):
-            if len(ops) == 2 and ops[1].type == A.ARM_OP_IMM:
-                raise Unsupported(f"{nm} imm")
-            first0, _ = r0[1], 0
+        if three and nm in ("vand", "vorr", "veor", "vbic", "vorn"):
             nd = 1 if r0[0] == "d" else 2
             d0 = r0[1] if r0[0] == "d" else 2 * r0[1]
             a0 = a_[1] if a_[0] == "d" else 2 * a_[1]
@@ -1186,26 +1367,45 @@ class FuncLifter:
                     right = f"(-{n_}>={esz}?({uty})0:({uty})({a}>>(-{n_})))"
                 return f"({n_}>=0?({n_}>={esz}?({uty})0:({uty})({a}<<{n_})):{right})"
             return emit(shk, False)
-        if nm == "vpadd":
-            a_r, b_r = regs[1], regs[2]
-            half = cnt // 2 if r0[0] == "q" else cnt // 2
-            _, ca = lanes(a_r)
+        if nm in ("vpadd", "vpmin", "vpmax"):
+            if len(regs) != 3 or any(r is None or r[0] != "d" for r in regs) or cnt < 2:
+                raise Unsupported(f"neon {nm}: invalid register pair")
             def pk(k):
-                src, j = (a_r, 2 * k) if k < ca // 2 else (b_r, 2 * (k - ca // 2))
-                if isf: return f"{el(src, j, True)}+{el(src, j + 1, True)}"
-                return f"({uty})({el(src, j)}+{el(src, j + 1)})"
+                src, j = regs[1 + (k >= cnt // 2)], 2 * (k % (cnt // 2))
+                a, b = el(src, j, isf), el(src, j + 1, isf)
+                if nm == "vpadd":
+                    return f"{a}+{b}" if isf else f"({uty})({a}+{b})"
+                if isf:
+                    op = "fminf" if nm == "vpmin" else "fmaxf"
+                    return f"(isnan({a})||isnan({b})?NAN:{op}({a},{b}))"
+                ty = sty if sgn else uty
+                cmp = "<" if nm == "vpmin" else ">"
+                return f"(({ty}){a}{cmp}({ty}){b})?{a}:{b}"
             return emit(pk)
         if nm in ("vtbl", "vtbx"):
-            tab = [vreg(i.reg_name(o.reg)) for o in ops[1:-1] if o.type == A.ARM_OP_REG]
-            tds = []
-            for k_, n_ in tab:
-                tds += [2 * n_, 2 * n_ + 1] if k_ == "q" else [n_]
+            if not 3 <= len(regs) <= 6 or any(r is None or r[0] != "d" for r in regs):
+                raise Unsupported(f"{nm}: expected D registers")
+            tds = [num for _, num in regs[1:-1]]
             idx_r = regs[-1]
             nbytes = 8 * len(tds)
             tbl = "{ uint8_t tb_[%d]; %s " % (nbytes, " ".join(f"memcpy(tb_+{8 * j},&V.b[{8 * d}],8);" for j, d in enumerate(tds)))
             body = " ".join(f"T[{k}]=V.b[{8 * idx_r[1] + k}]<{nbytes}?tb_[V.b[{8 * idx_r[1] + k}]]:{'V.b[%d]' % (8 * r0[1] + k) if nm == 'vtbx' else '0'};" for k in range(8))
             store = " ".join(f"V.b[{8 * r0[1] + k}]=T[{k}];" for k in range(8))
             return tbl + f"uint8_t T[8]; {body} {store} }}"
+        if nm in ("vtrn", "vzip", "vuzp"):
+            if len(regs) != 2 or regs[1] is None or regs[1][0] != r0[0] or cnt < 2:
+                raise Unsupported(f"neon {nm}: invalid register pair")
+            def source(out, lane):
+                if nm == "vtrn":
+                    return regs[lane % 2], (lane & ~1) + out
+                if nm == "vzip":
+                    index = out * cnt + lane
+                    return regs[index % 2], index // 2
+                index = 2 * lane + out
+                return regs[index // cnt], index % cnt
+            body = loop(2 * cnt, lambda k: el(*source(k // cnt, k % cnt)))
+            store = " ".join(f"{el(regs[k // cnt], k % cnt)}=T[{k}];" for k in range(2 * cnt))
+            return f"{{ {uty} T[{2 * cnt}]; {body} {store} }}"
         if nm in ("vrev64", "vrev32"):
             grp = 64 if nm == "vrev64" else 32
             per = grp // esz

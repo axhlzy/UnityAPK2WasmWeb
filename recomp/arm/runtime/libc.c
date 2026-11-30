@@ -15,6 +15,26 @@
 #include <dirent.h>
 #include <errno.h>
 #include <ctype.h>
+#ifdef UNITY_BUILD
+#include <pthread.h>
+#include <zlib.h>
+#endif
+
+
+// The browser guest is an Android application sandbox, not the host OS user.
+enum { APP_UID = 10000 };
+void imp_getuid(void) { RET(APP_UID); }
+void imp_geteuid(void) { imp_getuid(); }
+void imp_getgid(void) { imp_getuid(); }
+void imp_getegid(void) { imp_getuid(); }
+void imp_getpwuid(void) {
+  static const struct {
+    const char *name, *password;
+    uint32_t uid, gid;
+    const char *home, *shell;
+  } account = {"u0_a0", NULL, APP_UID, APP_UID, "/data/files", ""};
+  RET(ARG(0) == APP_UID ? (uintptr_t)&account : 0);
+}
 
 #define LOGI(...) fprintf(stderr, __VA_ARGS__)
 static const char *gs(uint32_t a) { return (const char *)P(a); }
@@ -46,11 +66,75 @@ static _Thread_local int g_errno;
 void imp___errno(void) { RET((uint32_t)(uintptr_t)&g_errno); }
 static void seterr(void) { g_errno = errno; }
 
+void imp_sigaltstack(void) {
+  // Wasm traps cannot be delivered on a guest POSIX signal stack.
+  g_errno = 38;
+  RET(-1);
+}
+
 // ------------------------------------------------------------------ paths
 // Guest absolute paths live under /data in the browser FS; asset reads go to /assets.
 const char *rt_fs_root(void) { static const char *r; if (!r) { r = getenv("ANDWASM_ROOT"); if (!r) r = ""; } return r; }
+#ifdef UNITY_BUILD
+static int write_proc(const char *name, const void *data, size_t size) {
+  int fd = open(name, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  if (fd < 0) return -1;
+  ssize_t written = write(fd, data, size);
+  int closed = close(fd);
+  return written == size && closed == 0 ? 0 : -1;
+}
+
+enum { ANDROID_HWCAP = (1u << 6) | (1u << 12) | (1u << 13) };
+void imp_getauxval(void) {
+  if (ARG(0) == 16) { RET(ANDROID_HWCAP); return; }
+  if (ARG(0) != 26) g_errno = 2;
+  RET(0);
+}
+
+static int prepare_cpu_files(void) {
+  if (mkdir("/android-cpu", 0755) && errno != EEXIST) return -1;
+  static const char cpuinfo[] = "processor\t: 0\nCPU architecture: 7\nFeatures\t: vfp neon vfpv3\n";
+  static const uint32_t auxv[] = {16, ANDROID_HWCAP, 26, 0, 0, 0};
+  return write_proc("/android-cpu/cpuinfo", cpuinfo, sizeof cpuinfo - 1) ||
+         write_proc("/android-cpu/auxv", auxv, sizeof auxv) ||
+         write_proc("/android-cpu/cores", "0\n", 2);
+}
+
+static void init_cpu_files(void) {
+  if (prepare_cpu_files()) {
+    perror("initialize guest CPU files");
+    abort();
+  }
+}
+#endif
+
+#ifdef UNITY_BUILD
+// z_stream has the same 32-bit layout; Unity uses zlib's default allocators.
+_Static_assert(sizeof(z_stream) == 56, "guest zlib stream layout");
+void imp_inflateInit2_(void) {
+  z_stream *s = ARGP(0);
+  const char *version = ARGP(2);
+  if (ARG(3) != sizeof *s || !version || version[0] != ZLIB_VERSION[0]) { RET(Z_VERSION_ERROR); return; }
+  if (s->zalloc || s->zfree) { RET(Z_STREAM_ERROR); return; }
+  RET(inflateInit2(s, (int)ARG(1)));
+}
+void imp_inflate(void) { RET(inflate(ARGP(0), (int)ARG(1))); }
+void imp_inflateEnd(void) { RET(inflateEnd(ARGP(0))); }
+#endif
 static const char *gpath(uint32_t a, char *buf, size_t n) {
   const char *p = gs(a);
+#ifdef UNITY_BUILD
+  const char *cpu = NULL;
+  if (!strcmp(p, "/proc/cpuinfo")) cpu = "/android-cpu/cpuinfo";
+  else if (!strcmp(p, "/proc/self/auxv")) cpu = "/android-cpu/auxv";
+  else if (!strcmp(p, "/sys/devices/system/cpu/present") || !strcmp(p, "/sys/devices/system/cpu/possible"))
+    cpu = "/android-cpu/cores";
+  if (cpu) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, init_cpu_files);
+    return cpu;
+  }
+#endif
   if (!strncmp(p, "assets/", 7)) { snprintf(buf, n, "%s/assets/%s", rt_fs_root(), p + 7); return buf; }
   if (p[0] == '/' && *rt_fs_root() && strncmp(p, "/dev/", 5) && strncmp(p, "/proc/", 6)) { snprintf(buf, n, "%s%s", rt_fs_root(), p); return buf; }
   return p;
@@ -124,6 +208,17 @@ void imp_fopen(void) {
   if (!f) seterr();
   if (getenv("FILE_TRACE")) LOGI("fopen(%s, %s) -> %p\n", p, gs(ARG(1)), (void *)f);
   RET((uint32_t)(uintptr_t)f);
+}
+void imp_fdopen(void) {
+  FILE *f = fdopen((int)ARG(0), gs(ARG(1)));
+  if (!f) seterr();
+  RET((uintptr_t)f);
+}
+void imp_setvbuf(void) {
+  static const int modes[] = {_IOFBF, _IOLBF, _IONBF};
+  uint32_t mode = ARG(2);
+  if (mode >= sizeof modes / sizeof *modes) { g_errno = 22; RET(-1); return; }
+  RET(setvbuf(hf(ARG(0)), ARGP(1), modes[mode], ARG(3)));
 }
 void imp_fclose(void) { FILE *f = hf(ARG(0)); RET(f == stdin || f == stdout || f == stderr ? 0 : fclose(f)); }
 void imp_fread(void) { RET(fread(ARGP(0), ARG(1), ARG(2), hf(ARG(3)))); }
@@ -247,6 +342,11 @@ void imp___android_log_print(void) {
   char b[4096]; areader r = words(3); gfmt(b, sizeof b, gs(ARG(2)), &r);
   LOGI("[%s/%s] %s\n", prio_name(ARG(0)), ARG(1) ? gs(ARG(1)) : "", b);
 }
+void imp___android_log_vprint(void) {
+  char b[4096]; areader r = valist(ARG(3)); gfmt(b, sizeof b, gs(ARG(2)), &r);
+  int n = LOGI("[%s/%s] %s\n", prio_name(ARG(0)), ARG(1) ? gs(ARG(1)) : "", b);
+  RET(n);
+}
 void imp___android_log_write(void) { LOGI("[%s/%s] %s\n", prio_name(ARG(0)), ARG(1) ? gs(ARG(1)) : "", ARG(2) ? gs(ARG(2)) : ""); }
 void imp___android_log_assert(void) {
   char b[2048] = ""; if (ARG(2)) { areader r = words(3); gfmt(b, sizeof b, gs(ARG(2)), &r); }
@@ -256,23 +356,70 @@ void imp___assert2(void) { LOGI("assertion failed: %s (%s:%d %s)\n", gs(ARG(3)),
 void imp___stack_chk_fail(void) { LOGI("stack smashing detected\n"); rt_trap(0); }
 void imp_abort(void) { LOGI("guest abort()\n"); rt_trap(0); }
 void imp_exit(void) { LOGI("guest exit(%d)\n", (int)ARG(0)); rt_trap(0); }
-void imp_raise(void) { LOGI("guest raise(%d)\n", (int)ARG(0)); RET(0); }
+// Record guest dispositions; only explicit guest raise() can deliver them.
+static uint32_t signal_handlers[32];
+void imp_signal(void) {
+  uint32_t sig = ARG(0);
+  if (!sig || sig >= 32 || sig == 9 || sig == 19) { g_errno = 22; RET(-1); return; }
+  RET(__atomic_exchange_n(&signal_handlers[sig], ARG(1), __ATOMIC_SEQ_CST));
+}
+void imp_raise(void) {
+  uint32_t sig = ARG(0);
+  if (!sig || sig >= 32) { g_errno = 22; RET(-1); return; }
+  uint32_t handler = __atomic_load_n(&signal_handlers[sig], __ATOMIC_SEQ_CST);
+  if (handler > 1) rt_call(handler, 1, sig);
+  else if (!handler && (sig == 4 || sig == 6 || sig == 7 || sig == 8 || sig == 11 || sig == 15))
+    rt_trap(0);
+  RET(0);
+}
 void imp_kill(void) { RET(0); }
 void imp___cxa_atexit(void) { RET(0); }
 void imp___aeabi_atexit(void) { RET(0); }
 void imp___cxa_finalize(void) {}
-void imp___gnu_Unwind_Find_exidx(void) { W32(ARG(1), 0); RET(0); }   // no unwind tables: C++ throw ends in terminate
+void imp_dl_unwind_find_exidx(void) {
+  extern const uint32_t EXIDX_COUNT, EXIDX[][4];
+  uint32_t offset = (ARG(0) & ~1u) - B;
+  for (uint32_t i = 0; i < EXIDX_COUNT; ++i) {
+    const uint32_t *row = EXIDX[i];
+    if (offset >= row[0] && offset < row[1]) {
+      W32(ARG(1), row[3]);
+      RET(B + row[2]);
+      return;
+    }
+  }
+  W32(ARG(1), 0);
+  RET(0);
+}
+void imp___gnu_Unwind_Find_exidx(void) { imp_dl_unwind_find_exidx(); }
 void imp_dladdr(void) { RET(0); }
 void imp_eglGetProcAddress(void);
 void imp___system_property_get(void) { W8(ARG(1), 0); RET(0); }
-void imp_sigaction(void) { RET(0); }
 void imp_sigemptyset(void) { if (ARG(0)) W32(ARG(0), 0); RET(0); }
+void imp_sigfillset(void) { W32(ARG(0), UINT32_MAX); RET(0); }
+static void change_sigset(int add) {
+  uint32_t sig = ARG(1), addr = ARG(0);
+  if (!sig || sig > 32) { g_errno = 22; RET(-1); return; }
+  uint32_t bit = 1u << (sig - 1);
+  W32(addr, add ? M32(addr) | bit : M32(addr) & ~bit);
+  RET(0);
+}
+void imp_sigaddset(void) { change_sigset(1); }
+void imp_sigdelset(void) { change_sigset(0); }
 void imp_prctl(void) { RET(0); }
 void imp_ioctl(void) { RET(-1); }
 void imp_fork(void) { RET(-1); }
 void imp_execvp(void) { RET(-1); }
 void imp_waitpid(void) { RET(-1); }
-void imp_syscall(void) { if (ARG(0) == 224) { void imp_gettid(void); imp_gettid(); return; } RET(-1); }   // __NR_gettid
+void imp_syscall(void) {
+  switch (ARG(0)) {
+    case 224: { extern void imp_gettid(void); imp_gettid(); return; }
+    case 240: { extern int rt_linux_futex(void); int result = rt_linux_futex();
+                if (result >= 0) { RET(result); return; }
+                g_errno = -result; break; }
+    default: g_errno = 38; break; // Linux ARM ENOSYS
+  }
+  RET(-1);
+}
 void imp_getrusage(void) { memset(ARGP(1), 0, 72); RET(0); }
 void imp_sysconf(void) {
   uint32_t n = ARG(0);
@@ -284,7 +431,21 @@ void imp_getenv(void) {
   const char *n = gs(ARG(0));
   static char hw[] = "armv7";
   if (!strcmp(n, "ARMHWCAP")) { RET((uint32_t)(uintptr_t)hw); return; }
+#ifdef UNITY_BUILD
+  RET((uintptr_t)getenv(n));
+#else
   RET(0);
+#endif
+}
+void imp_setenv(void) {
+  int result = setenv(gs(ARG(0)), gs(ARG(1)), ARG(2) != 0);
+  if (result < 0) seterr();
+  RET(result);
+}
+void imp_unsetenv(void) {
+  int result = unsetenv(gs(ARG(0)));
+  if (result < 0) seterr();
+  RET(result);
 }
 void imp_getcwd(void) { if (ARG(0)) { strncpy(ARGP(0), "/", ARG(1)); RET(ARG(0)); } else RET((uint32_t)(uintptr_t)strdup("/")); }
 void imp_arc4random(void) { RET(((uint32_t)rand() << 16) ^ (uint32_t)rand()); }
@@ -329,6 +490,14 @@ static int arm_oflags(uint32_t f) {   // ARM bionic O_* -> host
   if (f & 04000) h |= O_NONBLOCK; if (f & 040000) h |= O_DIRECTORY;
   return h;
 }
+static void fd_result(int r) { if (r < 0) seterr(); RET(r); }
+void imp_dup(void) { fd_result(dup((int)ARG(0))); }
+void imp_isatty(void) { int r = isatty((int)ARG(0)); if (!r) seterr(); RET(r); }
+void imp_fchmod(void) { fd_result(fchmod((int)ARG(0), ARG(1))); }
+void imp_ftruncate(void) { fd_result(ftruncate((int)ARG(0), (int32_t)ARG(1))); }
+void imp_rmdir(void) { char b[1024]; fd_result(rmdir(gpath(ARG(0), b, sizeof b))); }
+void imp_chmod(void) { char b[1024]; fd_result(chmod(gpath(ARG(0), b, sizeof b), ARG(1))); }
+void imp_readlink(void) { char b[1024]; fd_result(readlink(gpath(ARG(0), b, sizeof b), ARGP(1), ARG(2))); }
 void imp_open(void) { char b[1024]; int r = open(gpath(ARG(0), b, sizeof b), arm_oflags(ARG(1)), ARG(2)); if (r < 0) seterr(); RET(r); }
 void imp_read(void) { RET(read(ARG(0), ARGP(1), ARG(2))); }
 void imp_write(void) {

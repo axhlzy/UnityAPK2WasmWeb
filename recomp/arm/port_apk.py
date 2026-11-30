@@ -122,12 +122,21 @@ def main():
     ap.add_argument("package")
     ap.add_argument("--name")
     ap.add_argument("--work")
+    ap.add_argument("--symbols", help="matching unstripped or separate debug ELF for the selected native library")
     a = ap.parse_args()
     name = a.name or os.path.splitext(os.path.basename(a.package))[0]
     games = os.path.join(ROOT, "build", "games", name)
     work = a.work or os.path.join(games, "unpacked")
     base_apk, assets, lib, dex = unpack(a.package, work)
-    digest = hashlib.sha256(open(lib, "rb").read()).hexdigest()[:12]
+    digest = hashlib.sha256(b"ANDWASM guest tables v2\0")
+    symbols = os.path.abspath(a.symbols) if a.symbols else None
+    for path in (lib, symbols) if symbols else (lib,):
+        with open(path, "rb") as stream:
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+        if symbols and path == lib:
+            digest.update(b"\0ANDWASM symbol ELF\0")
+    digest = digest.hexdigest()[:12]
     libname = os.path.splitext(os.path.basename(lib))[0]
     cache = os.path.join(ROOT, "build", f"lib-{digest}")
     buildbox = libname == "libBBRuntime"
@@ -148,14 +157,17 @@ def main():
     # Lift + compile once per distinct library
     if not os.path.exists(os.path.join(cache, "table.c")):
         args = [sys.executable, os.path.join(HERE, "build_arm.py"), lib, cache, "--name", libname]
+        if symbols:
+            args += ["--symbols", symbols]
         if buildbox:
             for s in BUILDBOX_STUBS: args += ["--stub", s]
             for w in BUILDBOX_WRAPS: args += ["--wrap", w]
         run(args, cwd=ROOT)
         if buildbox:
             from elftools.elf.elffile import ELFFile
-            st = ELFFile(open(lib, "rb")).get_section_by_name(".symtab")
-            addr = next((s["st_value"] & ~1 for s in st.iter_symbols() if s.name == BUILDBOX_WRAPS[0]), None) if st else None
+            with open(symbols or lib, "rb") as stream:
+                st = ELFFile(stream).get_section_by_name(".symtab")
+                addr = next((s["st_value"] & ~1 for s in st.iter_symbols() if s.name == BUILDBOX_WRAPS[0]), None) if st else None
             if addr:
                 open(os.path.join(cache, "hooks.c"), "w").write(BUILDBOX_HOOKS % {"ADDR": f"{addr:X}"})
     else:

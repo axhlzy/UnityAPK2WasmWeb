@@ -20,8 +20,19 @@
   var Module = {
     canvas,
     print: (t) => console.log(t),
-    printErr: (t) => { console.log(t); const L = (window.__andwasmLog = window.__andwasmLog || []); if (L.length < 50000) L.push(t); if (/first frame/.test(t)) status.textContent = ''; },
-    setStatus: (t) => { if (t) status.textContent = t; },
+    printErr: (t) => {
+      console.log(t);
+      const log = (window.__andwasmLog = window.__andwasmLog || []);
+      if (log.length < 50000) log.push(t);
+      if (/worker sent an error|nativeRender returned false|^Aborted\(/.test(t)) {
+        status.dataset.failed = 'true';
+        status.textContent = 'Startup failed — see browser console';
+        Module.onGuestFailure?.();
+      } else if (/first frame/.test(t) && !status.dataset.failed) {
+        status.textContent = '';
+      }
+    },
+    setStatus: (t) => { if (t && !status.dataset.failed) status.textContent = t; },
     // ?env=NAME[=value] sets environment variables seen by the runtime (debug switches such as FILE_TRACE).
     preRun: [() => { for (const e of new URLSearchParams(location.search).getAll('env')) { const [k, v] = e.split('='); Module.ENV[k] = v || '1'; } }],
   };
@@ -86,6 +97,26 @@
     const unlock = () => { const c = audioCtx(); if (c && c.state === 'suspended') c.resume();
       if (A.music && A.music.paused && A.music.wanted) A.music.play().catch(() => {}); };
     ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => window.addEventListener(ev, unlock, { capture: true }));
+    let pcmNext = 0;
+    window.__awPcm16 = (ptr, frames, channels, rate) => {
+      const c = A.ctx;
+      if (!c || c.state !== 'running') return;
+      const now = c.currentTime;
+      if (pcmNext < now) pcmNext = now + 0.04;
+      if (pcmNext - now > 0.2) return;
+      const audio = c.createBuffer(channels, frames, rate);
+      const pcm = HEAP16;
+      for (let ch = 0; ch < channels; ch++) {
+        const data = audio.getChannelData(ch);
+        for (let i = 0, j = (ptr >> 1) + ch; i < frames; i++, j += channels)
+          data[i] = pcm[j] / 32768;
+      }
+      const source = c.createBufferSource();
+      source.buffer = audio;
+      source.connect(c.destination);
+      source.start(pcmNext);
+      pcmNext += audio.duration;
+    };
     const buffer = (path, cb) => {
       if (A.bufs[path]) return cb(A.bufs[path]);
       const c = audioCtx(), b = c && bytes(path); if (!b) return;

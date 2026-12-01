@@ -51,14 +51,21 @@ export function createGlesImages({gl, view, bytesAt, f32}) {
     if (row?.singular !== kind) throw new Error(`invalid GLES ${kind} name ${id}`);
     return row.obj;
   }
+  const textureSwizzle = new WeakMap();
+  const alphaStorage = new WeakSet();
+  const bound2D = g => g.getParameter(g.TEXTURE_BINDING_2D);
+  const isAlphaSwizzle = g => {
+    const swizzle = textureSwizzle.get(bound2D(g));
+    return swizzle && swizzle[0] === 0 && swizzle[1] === 0 && swizzle[2] === 0 && swizzle[3] === g.RED;
+  };
   const actions = {
-    glActiveTexture: 'activeTexture', glGenerateMipmap: 'generateMipmap', glTexParameteri: 'texParameteri',
-    glTexStorage2D: 'texStorage2D', glRenderbufferStorage: 'renderbufferStorage',
+    glActiveTexture: 'activeTexture', glGenerateMipmap: 'generateMipmap',
+    glRenderbufferStorage: 'renderbufferStorage',
     glRenderbufferStorageMultisample: 'renderbufferStorageMultisample', glTexStorage3D: 'texStorage3D',
   };
   for (const [name, fn] of Object.entries(actions)) api[name] = (...args) => {
     // Host dispatch also supplies unused integer registers and the guest stack pointer.
-    const arity = {activeTexture: 1, generateMipmap: 1, texParameteri: 3, texStorage2D: 5,
+    const arity = {activeTexture: 1, generateMipmap: 1,
       renderbufferStorage: 4, renderbufferStorageMultisample: 5, texStorage3D: 6}[fn];
     gl()[fn](...args.slice(0, arity).map(int)); return 0n;
   };
@@ -85,7 +92,47 @@ export function createGlesImages({gl, view, bytesAt, f32}) {
     const src = bytesAt(ptr, BigInt(length));
     return new ArrayType(src.buffer, src.byteOffset, length / ArrayType.BYTES_PER_ELEMENT);
   }
+  function uploadAlpha(g, width, height, ptr, upload) {
+    if (!ptr) { upload(null); return; }
+    const fields = [g.UNPACK_ALIGNMENT, g.UNPACK_ROW_LENGTH, g.UNPACK_SKIP_ROWS, g.UNPACK_SKIP_PIXELS];
+    const values = fields.map(field => g.getParameter(field));
+    const [alignment, row, skipRows, skipPixels] = values;
+    const src = pixelView(g, width, height, g.RED, g.UNSIGNED_BYTE, ptr);
+    const rgba = new Uint8Array(width * height * 4);
+    const stride = Math.ceil((row || width) / alignment) * alignment;
+    for (let y = 0; y < height; ++y) {
+      const start = (skipRows + y) * stride + skipPixels;
+      for (let x = 0; x < width; ++x) rgba[(y * width + x) * 4 + 3] = src[start + x];
+    }
+    try {
+      for (let i = 1; i < fields.length; ++i) if (values[i]) g.pixelStorei(fields[i], 0);
+      upload(rgba);
+    } finally {
+      for (let i = 1; i < fields.length; ++i) if (values[i]) g.pixelStorei(fields[i], values[i]);
+    }
+  }
   return Object.assign(api, {
+    glTexParameteri(target, param, value) {
+      const g = gl(), t = enum_(target), pname = enum_(param);
+      if (pname >= 0x8e42 && pname <= 0x8e45) {
+        if (t === g.TEXTURE_2D) {
+          const texture = bound2D(g);
+          if (texture) {
+            let channels = textureSwizzle.get(texture);
+            if (!channels) textureSwizzle.set(texture, channels = [g.RED, 0x1904, 0x1905, g.ALPHA]);
+            channels[pname - 0x8e42] = enum_(value);
+          }
+        }
+      } else g.texParameteri(t, pname, int(value));
+      return 0n;
+    },
+    glTexStorage2D(target, levels, internal, width, height) {
+      const g = gl(), t = enum_(target), format = enum_(internal);
+      const expanded = t === g.TEXTURE_2D && format === g.R8 && isAlphaSwizzle(g);
+      if (expanded) alphaStorage.add(bound2D(g));
+      g.texStorage2D(t, int(levels), expanded ? g.RGBA8 : format, int(width), int(height));
+      return 0n;
+    },
     glGenSamplers(count, dst) {
       const g = gl(), s = state(g);
       for (let i = 0, n = int(count); i < n; ++i) {
@@ -142,12 +189,25 @@ export function createGlesImages({gl, view, bytesAt, f32}) {
     },
     glTexImage2D(target, level, internal, width, height, border, format, type, sp) {
       const ptr = view(sp, 8).getBigUint64(0, true), g = gl();
+      if (enum_(target) === g.TEXTURE_2D && enum_(internal) === g.R8 && enum_(format) === g.RED &&
+          enum_(type) === g.UNSIGNED_BYTE && isAlphaSwizzle(g)) {
+        alphaStorage.add(bound2D(g));
+        uploadAlpha(g, int(width), int(height), ptr, pixels =>
+          g.texImage2D(g.TEXTURE_2D, int(level), g.RGBA8, int(width), int(height), int(border), g.RGBA, g.UNSIGNED_BYTE, pixels));
+        return 0n;
+      }
       g.texImage2D(enum_(target), int(level), enum_(internal), int(width), int(height), int(border), enum_(format), enum_(type),
         pixelView(g, int(width), int(height), enum_(format), enum_(type), ptr));
       return 0n;
     },
     glTexSubImage2D(target, level, x, y, width, height, format, type, sp) {
       const g = gl(), ptr = view(sp, 8).getBigUint64(0, true);
+      if (enum_(target) === g.TEXTURE_2D && enum_(format) === g.RED && enum_(type) === g.UNSIGNED_BYTE &&
+          alphaStorage.has(bound2D(g))) {
+        uploadAlpha(g, int(width), int(height), ptr, pixels =>
+          g.texSubImage2D(g.TEXTURE_2D, int(level), int(x), int(y), int(width), int(height), g.RGBA, g.UNSIGNED_BYTE, pixels));
+        return 0n;
+      }
       g.texSubImage2D(enum_(target), int(level), int(x), int(y), int(width), int(height), enum_(format), enum_(type),
         pixelView(g, int(width), int(height), enum_(format), enum_(type), ptr));
       return 0n;

@@ -1696,7 +1696,12 @@ export async function loadJni(wasm, image, classNames, imports = {}, natives = {
       }
     },
     memset(dst, value, size) {
-      if (size) bytesAt(dst, size).fill(Number(value & 255n));
+      const byte = Number(value & 255n);
+      for (let offset = 0n; offset < size;) {
+        const count = memoryRun(dst + offset, size - offset);
+        bytesAt(dst + offset, count).fill(byte);
+        offset += count;
+      }
       return dst;
     },
     memchr(ptr, needle, size) {
@@ -1711,11 +1716,20 @@ export async function loadJni(wasm, image, classNames, imports = {}, natives = {
       return 0n;
     },
     memcpy(dst, src, size) {
-      if (size) bytesAt(dst, size).set(bytesAt(src, size));
-      return dst;
+      return startup.memmove(dst, src, size);
     },
     memmove(dst, src, size) {
-      if (size) bytesAt(dst, size).set(bytesAt(src, size));
+      const backward = dst > src && dst - src < size;
+      for (let done = 0n; done < size;) {
+        const remaining = size - done;
+        const a = backward ? dst + remaining - 1n : dst + done;
+        const b = backward ? src + remaining - 1n : src + done;
+        const av = memoryRun(a, remaining, backward), bv = memoryRun(b, remaining, backward);
+        const count = av < bv ? av : bv;
+        const offset = backward ? remaining - count : done;
+        bytesAt(dst + offset, count).set(bytesAt(src + offset, count));
+        done += count;
+      }
       return dst;
     },
     pthread_mutexattr_init(ptr) {
@@ -1839,6 +1853,20 @@ export async function loadJni(wasm, image, classNames, imports = {}, natives = {
     const n = Number(size);
     return new Uint8Array(e.memory.buffer, e.guest_address(addr, n) >>> 0, n);
   };
+  function memoryRun(address, size, backward = false) {
+    if (address < mmapBase || address >= mmapLimit) return size;
+    const index = Number((address - mmapBase) >> 12n);
+    const table = pageTable(), physical = table[index];
+    const step = backward ? -1 : 1;
+    const within = address & 4095n;
+    let length = backward ? within + 1n : 4096n - within;
+    if (!physical || physical & 1) return size; // Preserve the guest protection fault.
+    for (let page = index + step; length < size && table[page] === physical + (page - index) * 4096; page += step) {
+      if (!table[page]) break;
+      length += 4096n;
+    }
+    return length < size ? length : size;
+  }
   const get = addr => view(addr, 8).getBigUint64(0, true);
   const put = (addr, val) => view(addr, 8).setBigUint64(0, val, true);
   const streams = base + 2048n;
@@ -1859,15 +1887,16 @@ export async function loadJni(wasm, image, classNames, imports = {}, natives = {
       throw new Error(`missing relocation slot ${key} for ${name}`);
   }
   }
-  const cstring = (addr, limit = -1) => {
+  const cstring = (addr, limit = -1, maxBytes = 4096) => {
     const bytes = [];
     if (!addr) throw new Error('null JNI string pointer');
-    for (let i = 0n; i < 4096n && (limit < 0 || i < limit); ++i) {
+    const end = BigInt(limit >= 0 ? Math.min(limit, maxBytes) : maxBytes);
+    for (let i = 0n; i < end; ++i) {
       const c = view(addr + i, 1).getUint8(0);
       if (!c) return decoder.decode(Uint8Array.from(bytes));
       bytes.push(c);
     }
-    if (limit >= 0 && limit <= 4096) return decoder.decode(Uint8Array.from(bytes));
+    if (limit >= 0 && limit <= maxBytes) return decoder.decode(Uint8Array.from(bytes));
     throw new Error('unterminated JNI string');
   };
   const internCString = value => {

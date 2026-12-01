@@ -1314,8 +1314,8 @@ def jump_table(cs, image, branch, incoming_bounds, entry):
     else:
         # LLVM may materialize a table in a loop preheader, including in a
         # caller-saved register when the loop does not make calls.
-        callee_saved = table_reg in {f"x{i}" for i in range(19, 29)}
-        start = max(entry, load.address - 512)
+        callee_saved = table_reg in {f"x{i}" for i in range(19, 30)}
+        start = max(entry, load.address - 1024)
         if start >= load.address:
             return ()
         try:
@@ -1328,6 +1328,8 @@ def jump_table(cs, image, branch, incoming_bounds, entry):
         if len(region) * 4 != load.address - start:
             return ()
         aliases = (table_reg, "w" + table_reg[1:])
+        if table_reg == "x29":
+            aliases += ("fp",)
         definitions = [i for i in region if any(i.reg_name(r) in aliases for r in i.regs_access()[1])]
         if len(definitions) < 2 or definitions[-2].mnemonic != "adrp" or definitions[-1].mnemonic != "add":
             return ()
@@ -1367,8 +1369,11 @@ def jump_table(cs, image, branch, incoming_bounds, entry):
                             for i in tail if ins.address < i.address < load.address and writes(i, index_aliases)))
                 if re.fullmatch(r"w\d+", compared) and compared not in index_aliases and not copy_valid:
                     copies = [i for i in tail if guard.address < i.address < load.address and writes(i, index_aliases)]
-                    copy_valid = (len(copies) == 1 and copies[0].mnemonic == "mov" and
-                                  copies[0].op_str.split(", ") == [index_aliases[1], compared] and
+                    copy_valid = (len(copies) == 1 and
+                                  ((copies[0].mnemonic == "mov" and
+                                    copies[0].op_str.split(", ") == [index_aliases[1], compared]) or
+                                   (copies[0].mnemonic == "and" and
+                                    copies[0].op_str == f"{index_reg}, x{compared[1:]}, #0xffffffff")) and
                                   not any(ins.address < i.address < copies[0].address and
                                           writes(i, (compared, "x" + compared[1:])) for i in tail))
                 if (ins.operands[1].type == ARM64_OP_IMM and

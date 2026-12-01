@@ -223,7 +223,7 @@ export function createGlesDraw({gl, view, bytesAt, cstring, f32, reserve, releas
       for (let i = 0; i < n; i++) {
         const ptr = pointers.getBigUint64(i * 8, true);
         const size = sizes ? sizes.getInt32(i * 4, true) : -1;
-        if (size < 0) source += decoder.decode() + cstring(ptr);
+        if (size < 0) source += decoder.decode() + cstring(ptr, -1, 1024 * 1024);
         else if (size) source += decoder.decode(bytesAt(ptr, BigInt(size)), {stream: true});
       }
       s.ctx.shaderSource(shader.object, source + decoder.decode());

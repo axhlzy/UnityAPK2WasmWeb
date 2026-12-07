@@ -4,15 +4,15 @@
 
 ## ARM64：从 APK 构建到浏览器
 
-以下命令在本仓库根目录执行。完整打包流程使用同级 `UnityWasmDemo/AndwasmBuild/` 的辅助脚本；**APK-only 模式不读取 Unity Demo 的 APK 或符号文件**。准备 Python 3.10+、Wasm Clang/wasm-ld、Android NDK Clang 和 Android SDK Build Tools 的 `aapt`。先用 `python -m pip install capstone pyelftools brotli` 安装 Python 依赖。
+以下命令在本仓库根目录执行。完整打包脚本位于 `tools/arm64/`，不依赖外部目录。**APK-only 模式不读取 Unity Demo 的 APK 或符号文件**。准备 Python 3.10+、Wasm Clang/wasm-ld、Android NDK Clang 和 Android SDK Build Tools 的 `aapt`。先用 `python -m pip install capstone pyelftools brotli` 安装 Python 依赖。
 
-1. 将有权使用的 ARM64 APK 放到 `../apk-web-projects/01_example.game/original/app.apk`。该目录只放一个 APK。APK 需包含 `lib/arm64-v8a/libunity.so`、`libil2cpp.so` 和 `assets/bin/Data/boot.config`。
+1. 将有权使用的 ARM64 APK 放到 `example/01_example.game/original/app.apk`。该目录只放一个 APK。APK 需包含 `lib/arm64-v8a/libunity.so`、`libil2cpp.so` 和 `assets/bin/Data/boot.config`。
 2. 将示例中的编译器路径替换为本机实际路径，再构建并压缩：
 
 ```bash
-python ../UnityWasmDemo/AndwasmBuild/build_arm64_player.py "D:/toolchain/wasm/clang.exe" --android-clang "D:/toolchain/android/clang.exe" --aapt "D:/Android/build-tools/35.0.0/aapt.exe" --apk-only --shared-memory --apk ../apk-web-projects/01_example.game/original/app.apk --output-dir ../apk-web-projects/01_example.game/arm64
-python ../UnityWasmDemo/AndwasmBuild/compress_arm64_build.py ../apk-web-projects/01_example.game/arm64
-python ../UnityWasmDemo/AndwasmBuild/package_arm64_releases.py --portrait 01_example.game
+python tools/arm64/build_arm64_player.py "D:/toolchain/wasm/clang.exe" --android-clang "D:/toolchain/android/clang.exe" --aapt "D:/Android/build-tools/35.0.0/aapt.exe" --apk-only --shared-memory --apk example/01_example.game/original/app.apk --output-dir example/01_example.game/arm64
+python tools/arm64/compress_arm64_build.py example/01_example.game/arm64
+python tools/arm64/package_arm64_releases.py --portrait 01_example.game
 ```
 
 横屏游戏将 `--portrait` 换为 `--landscape`。只想检查输入包时，可给构建脚本传 `--apk <APK路径> --output-dir <输出目录> --compatibility-only`，查看生成的 `apk-compatibility.json`。

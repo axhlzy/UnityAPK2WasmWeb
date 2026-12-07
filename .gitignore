@@ -5,3 +5,5 @@ build/
 *.apkm
 *-web/
 __pycache__/
+*.o
+*.so

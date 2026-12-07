@@ -1,0 +1,21 @@
+APK compatibility report: F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\14_com.GTopUp.BlasterBlockMasterFun\arm64\apk-compatibility.json
+libunity.so: 11422 relocated code pointers
+libil2cpp.so: 167948 relocated code pointers
+Compiling 180 AArch64 Wasm partitions with 6 workers
+Linking AArch64 Wasm partitions
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\14_com.GTopUp.BlasterBlockMasterFun\arm64\libunity-player-threaded.wasm.br: 957,098,612 -> 95,793,670 bytes (verified)
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\14_com.GTopUp.BlasterBlockMasterFun\arm64\libunity-player-threaded.img.br: 75,541,872 -> 20,695,041 bytes (verified)
+Packaged apk-web-projects\14_com.GTopUp.BlasterBlockMasterFun\release
+Checked apk-web-projects\14_com.GTopUp.BlasterBlockMasterFun\release
+  DEFLATED   9809080  assets/bin/Data/Managed/Metadata/global-metadata.dat
+  DEFLATED       900  assets/bin/Data/Managed/Resources/Newtonsoft.Json.dll-resources.dat
+  DEFLATED     93718  assets/bin/Data/Managed/Resources/System.Data.dll-resources.dat
+  DEFLATED     25453  assets/bin/Data/Managed/Resources/System.Drawing.dll-resources.dat
+  DEFLATED    337563  assets/bin/Data/Managed/Resources/mscorlib.dll-resources.dat
+  DEFLATED      2367  assets/bin/Data/RuntimeInitializeOnLoads.json
+  DEFLATED      3502  assets/bin/Data/ScriptingAssemblies.json
+  DEFLATED       151  assets/bin/Data/boot.config
+  STORED    10230411  assets/bin/Data/data.unity3d
+  STORED     1761920  assets/bin/Data/sharedassets0.resource
+  DEFLATED   1121184  assets/bin/Data/unity default resources
+  STORED          36  assets/bin/Data/unity_app_guid

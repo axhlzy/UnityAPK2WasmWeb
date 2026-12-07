@@ -1,0 +1,7 @@
+APK compatibility report: F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\14_com.GTopUp.BlasterBlockMasterFun\arm64\apk-compatibility.json
+libunity.so: 11422 relocated code pointers
+libil2cpp.so: 167948 relocated code pointers
+Compiling 180 AArch64 Wasm partitions with 6 workers
+Linking AArch64 Wasm partitions
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\14_com.GTopUp.BlasterBlockMasterFun\arm64\libunity-player-threaded.wasm.br: 957,168,719 -> 95,791,767 bytes (verified)
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\14_com.GTopUp.BlasterBlockMasterFun\arm64\libunity-player-threaded.img.br: 75,541,872 -> 20,695,041 bytes (verified)

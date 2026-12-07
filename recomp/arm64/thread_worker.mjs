@@ -2,12 +2,15 @@ import {loadJni} from './jni_host.mjs';
 
 self.onmessage = async ({data}) => {
   const {module, memory, controls, keyDefinitions, signals, signalMask,
-    recordOffset, imports, classes, assets, assetFdStorage, clockOrigin, verboseNativeLog, diagnostics, thread, looper, port} = data;
+    recordOffset, imports, classes, assets, assetFdStorage, methodHeads, clockOrigin, verboseNativeLog,
+    diagnostics, thread, looper, port} = data;
   const record = () => new Int32Array(memory.buffer, recordOffset, 1);
   let exitState = 1;
   try {
     const jni = await loadJni(module, null, classes, imports, {}, assets,
-      {memory, controls, keyDefinitions, signals, signalMask, assetFdStorage, clockOrigin, verboseNativeLog, diagnostics, thread,
+      {memory, controls, keyDefinitions, signals, signalMask, assetFdStorage, methodHeads, clockOrigin,
+        verboseNativeLog, diagnostics, thread,
+        postReflectionCallback: jniReflection => self.postMessage({jniReflection}),
         onNativeLog: (level, message) => self.postMessage({nativeLog: {level, message}})});
     if (looper) {
       await jni.runLooper(port, looper);

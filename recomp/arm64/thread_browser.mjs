@@ -10,7 +10,7 @@ export function spawnBrowserThread(payload, onMessage) {
   return port1;
 }
 
-export function handleThreadRequest(data, reportError = console.error) {
+export function handleThreadRequest(data, reportError = console.error, onPcm, onReflectionCallback) {
   if (!data?.pthread) return false;
   const {pthread, port} = data;
   let worker;
@@ -25,9 +25,12 @@ export function handleThreadRequest(data, reportError = console.error) {
   try {
     worker = new Worker(new URL('./thread_worker.mjs', import.meta.url), {type: 'module'});
     worker.onmessage = ({data}) => {
-      if (!handleThreadRequest(data, reportError)) {
+      if (!handleThreadRequest(data, reportError, onPcm, onReflectionCallback)) {
         if (data?.error) reportError(data.error);
         else if (data?.nativeLog) console[data.nativeLog.level](data.nativeLog.message);
+        else if (data?.jniReflection) onReflectionCallback(data.jniReflection);
+        else if (pthread.looper?.audio && data?.pcm) onPcm?.(data);
+        else if (pthread.looper?.audio && data?.audioError) console.error(data.audioError);
       }
     };
     worker.onerror = event => failed(event.message || 'AArch64 pthread module failed to start');

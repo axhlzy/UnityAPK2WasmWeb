@@ -1,0 +1,7 @@
+APK compatibility report: F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\17_com.AtomEntertainment.DoggyRun\arm64\apk-compatibility.json
+libunity.so: 11643 relocated code pointers
+libil2cpp.so: 89574 relocated code pointers
+Compiling 115 AArch64 Wasm partitions with 6 workers
+Linking AArch64 Wasm partitions
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\17_com.AtomEntertainment.DoggyRun\arm64\libunity-player-threaded.wasm.br: 559,526,041 -> 62,525,608 bytes (verified)
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\17_com.AtomEntertainment.DoggyRun\arm64\libunity-player-threaded.img.br: 49,270,128 -> 13,794,723 bytes (verified)

@@ -1,3 +1,12 @@
+import {decodeEtc2Rgba} from './etc2_rgba.mjs';
+
+const etcContexts = new WeakMap();
+function expandEtc(g, format) {
+  if (format !== 0x9274 && format !== 0x9275 && format !== 0x9278 && format !== 0x9279) return 0;
+  if (!etcContexts.has(g)) etcContexts.set(g, !!g.getExtension('WEBGL_compressed_texture_etc'));
+  return etcContexts.get(g) ? 0 : format & 1 ? g.SRGB8_ALPHA8 : g.RGBA8;
+}
+
 const contexts = new WeakMap();
 function state(gl) {
   let s = contexts.get(gl);
@@ -6,7 +15,7 @@ function state(gl) {
 }
 export const glesImageObjectName = (gl, ref) => state(gl).names.get(ref);
 
-export function createGlesImages({gl, view, bytesAt, f32}) {
+export function createGlesImages({gl, view, bytesAt, readBytes, f32}) {
   const api = {};
   const int = n => Number(BigInt.asIntN(32, n));
   const enum_ = n => Number(BigInt.asUintN(32, n));
@@ -89,7 +98,7 @@ export function createGlesImages({gl, view, bytesAt, f32}) {
     const imageHeight = volume && g.getParameter(g.UNPACK_IMAGE_HEIGHT) || height;
     const skipImages = volume ? g.getParameter(g.UNPACK_SKIP_IMAGES) : 0;
     const length = ((skipImages + depth - 1) * imageHeight + skipRows + height - 1) * stride + (skipPixels + width) * pixel;
-    const src = bytesAt(ptr, BigInt(length));
+    const src = (pack ? bytesAt : readBytes)(ptr, BigInt(length));
     return new ArrayType(src.buffer, src.byteOffset, length / ArrayType.BYTES_PER_ELEMENT);
   }
   function uploadAlpha(g, width, height, ptr, upload) {
@@ -111,6 +120,17 @@ export function createGlesImages({gl, view, bytesAt, f32}) {
       for (let i = 1; i < fields.length; ++i) if (values[i]) g.pixelStorei(fields[i], values[i]);
     }
   }
+  function uploadEtc(g, ptr, size, width, height, format, upload) {
+    const pixels = new Uint8Array(decodeEtc2Rgba(readBytes(ptr, size), width, height, format >= 0x9278).buffer);
+    const params = [g.UNPACK_ALIGNMENT, g.UNPACK_ROW_LENGTH, g.UNPACK_SKIP_ROWS, g.UNPACK_SKIP_PIXELS];
+    const before = params.map(p => g.getParameter(p));
+    try {
+      for (let i = 0; i < params.length; ++i) g.pixelStorei(params[i], i === 0 ? 1 : 0);
+      upload(pixels);
+    } finally {
+      for (let i = 0; i < params.length; ++i) g.pixelStorei(params[i], before[i]);
+    }
+  }
   return Object.assign(api, {
     glTexParameteri(target, param, value) {
       const g = gl(), t = enum_(target), pname = enum_(param);
@@ -130,7 +150,7 @@ export function createGlesImages({gl, view, bytesAt, f32}) {
       const g = gl(), t = enum_(target), format = enum_(internal);
       const expanded = t === g.TEXTURE_2D && format === g.R8 && isAlphaSwizzle(g);
       if (expanded) alphaStorage.add(bound2D(g));
-      g.texStorage2D(t, int(levels), expanded ? g.RGBA8 : format, int(width), int(height));
+      g.texStorage2D(t, int(levels), expanded ? g.RGBA8 : expandEtc(g, format) || format, int(width), int(height));
       return 0n;
     },
     glGenSamplers(count, dst) {
@@ -177,14 +197,14 @@ export function createGlesImages({gl, view, bytesAt, f32}) {
     glCompressedTexImage3D(target, level, format, w, h, d, border, size, sp) {
       const ptr = view(sp, 8).getBigUint64(0, true);
       gl().compressedTexImage3D(enum_(target), int(level), enum_(format), int(w), int(h), int(d), int(border),
-        bytesAt(ptr, BigInt(int(size))));
+        readBytes(ptr, BigInt(int(size))));
       return 0n;
     },
     glCompressedTexSubImage3D(target, level, x, y, z, w, h, d, sp) {
       const format = cell(sp, 0).getUint32(0, true), size = cell(sp + 8n, 0).getInt32(0, true);
       const ptr = view(sp + 16n, 8).getBigUint64(0, true);
       gl().compressedTexSubImage3D(enum_(target), int(level), int(x), int(y), int(z), int(w), int(h), int(d),
-        format, bytesAt(ptr, BigInt(size)));
+        format, readBytes(ptr, BigInt(size)));
       return 0n;
     },
     glTexImage2D(target, level, internal, width, height, border, format, type, sp) {
@@ -213,12 +233,27 @@ export function createGlesImages({gl, view, bytesAt, f32}) {
       return 0n;
     },
     glCompressedTexImage2D(target, level, format, width, height, border, size, ptr) {
-      gl().compressedTexImage2D(enum_(target), int(level), enum_(format), int(width), int(height), int(border), bytesAt(ptr, size));
+      const g = gl(), t = enum_(target), fmt = enum_(format), w = int(width), h = int(height);
+      const expanded = expandEtc(g, fmt);
+      if (expanded) {
+        uploadEtc(g, ptr, size, w, h, fmt, pixels =>
+          g.texImage2D(t, int(level), expanded, w, h, int(border), g.RGBA, g.UNSIGNED_BYTE, pixels));
+      } else g.compressedTexImage2D(t, int(level), fmt, w, h, int(border), readBytes(ptr, size));
       return 0n;
     },
     glCompressedTexSubImage2D(target, level, x, y, width, height, format, size, sp) {
       const ptr = view(sp, 8).getBigUint64(0, true);
-      gl().compressedTexSubImage2D(enum_(target), int(level), int(x), int(y), int(width), int(height), enum_(format), bytesAt(ptr, size));
+      const g = gl(), t = enum_(target), fmt = enum_(format), w = int(width), h = int(height);
+      if (expandEtc(g, fmt)) {
+        uploadEtc(g, ptr, size, w, h, fmt, pixels =>
+          g.texSubImage2D(t, int(level), int(x), int(y), w, h, g.RGBA, g.UNSIGNED_BYTE, pixels));
+      } else g.compressedTexSubImage2D(t, int(level), int(x), int(y), w, h, fmt, readBytes(ptr, size));
+      return 0n;
+    },
+    glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, sp) {
+      const args = view(sp, 16);
+      gl().blitFramebuffer(int(sx0), int(sy0), int(sx1), int(sy1),
+        int(dx0), int(dy0), int(dx1), int(dy1), args.getUint32(0, true), args.getUint32(8, true));
       return 0n;
     },
     glFramebufferTexture2D(target, attachment, kind, id, level) {
@@ -240,7 +275,9 @@ export function createGlesImages({gl, view, bytesAt, f32}) {
     glReadPixels(x, y, width, height, format, type, ptr) {
       const g = gl();
       g.readPixels(int(x), int(y), int(width), int(height), enum_(format), enum_(type),
-        pixelView(g, int(width), int(height), enum_(format), enum_(type), ptr, true)); return 0n;
+        g.getParameter(g.PIXEL_PACK_BUFFER_BINDING) !== null ? Number(ptr) :
+          pixelView(g, int(width), int(height), enum_(format), enum_(type), ptr, true));
+      return 0n;
     },
   });
 }

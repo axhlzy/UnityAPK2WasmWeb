@@ -1,0 +1,5 @@
+APK compatibility report: F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\4_com.secomp.speedescape\arm64\apk-compatibility.json
+libunity.so: 22114 relocated code pointers
+libil2cpp.so: 72702 relocated code pointers
+Compiling 124 AArch64 Wasm partitions with 5 workers
+Linking AArch64 Wasm partitions

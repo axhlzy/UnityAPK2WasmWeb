@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unity Android ARM64 Preview</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%232a76d3' d='M3 3h26v26H3z'/%3E%3Cpath fill='white' d='m12 8 12 8-12 8z'/%3E%3C/svg%3E">
+<style>
+  body { font: 1rem system-ui, sans-serif; }
+  canvas { display: block; max-width: 100%; height: auto; background: #171717; }
+  canvas.portrait { width: min(100%, 450px, calc((100dvh - 4rem) * 9 / 16)); margin-inline: auto; }
+</style>
+<canvas id="unity-canvas" width="800" height="450" aria-label="Unity Android ARM64 player"></canvas>
+<button id="audio-enable" type="button">Enable sound</button>
+<p id="player-status" role="status">Starting the Unity player…</p>
+<progress id="unity-loading" aria-label="Unity is loading" hidden></progress>
+<script type="module">
+  import {handleThreadRequest} from './runtime/thread_browser.mjs';
+  const canvas = document.querySelector('#unity-canvas');
+  const status = document.querySelector('#player-status');
+  const soundButton = document.querySelector('#audio-enable');
+  let audio, nextAudioTime = 0, audioStarted = false, audioUnlocked = false;
+  let audioChunks = 0, audioUnderruns = 0, audioDropped = 0;
+  let pcmPeak = 0, nonSilentChunks = 0;
+  const audioSources = new Set();
+  async function syncAudio() {
+    if (!audio) return;
+    if (document.hidden) {
+      for (const source of audioSources) source.stop();
+      audioSources.clear();
+      audioStarted = false;
+      nextAudioTime = 0;
+      await audio.suspend();
+    } else if (audioUnlocked) {
+      await audio.resume();
+    }
+  }
+  const reportAudioError = error => console.error('Could not change Unity audio state:', error);
+  function showAudioState() {
+    const state = audio?.state ?? 'locked';
+    status.dataset.audioState = state;
+    soundButton.hidden = state === 'running';
+  }
+  async function enableAudio() {
+    if (document.hidden || audio?.state === 'running' || navigator.userActivation?.isActive === false) return;
+    try {
+      if (!audio) {
+        audio = new AudioContext();
+        audio.addEventListener('statechange', showAudioState);
+      }
+      await audio.resume();
+      audioUnlocked = audio.state === 'running';
+      await syncAudio();
+      showAudioState();
+    } catch (error) { reportAudioError(error); }
+  }
+  showAudioState();
+  soundButton.addEventListener('click', enableAudio);
+  canvas.addEventListener('pointerup', enableAudio);
+  document.addEventListener('visibilitychange', () => syncAudio().catch(reportAudioError));
+  function playPcm({pcm, rate, frames, channels}) {
+    if (document.hidden || audio?.state !== 'running') return;
+    const now = audio.currentTime;
+    ++audioChunks;
+    if (audioStarted && nextAudioTime < now) ++audioUnderruns;
+    const overrun = nextAudioTime > now + 0.45;
+    if (overrun) ++audioDropped;
+    if (audioChunks === 1 || audioChunks % 60 === 0) {
+      status.dataset.audioChunks = audioChunks;
+      status.dataset.audioUnderruns = audioUnderruns;
+      status.dataset.audioDropped = audioDropped;
+    }
+    if (overrun) return;
+    const samples = new Int16Array(pcm);
+    const buffer = audio.createBuffer(channels, frames, rate);
+    let peak = 0;
+    for (let channel = 0; channel < channels; ++channel) {
+      const out = buffer.getChannelData(channel);
+      for (let i = 0; i < frames; ++i) {
+        const sample = samples[i * channels + channel];
+        out[i] = sample / 32768;
+        peak = Math.max(peak, Math.abs(sample));
+      }
+    }
+    if (peak > 0) ++nonSilentChunks;
+    pcmPeak = Math.max(pcmPeak, peak);
+    if (audioChunks === 1 || audioChunks % 60 === 0)
+      status.dataset.audioSignal = `${nonSilentChunks}/${audioChunks}:${pcmPeak}`;
+    const source = audio.createBufferSource();
+    source.buffer = buffer;
+    source.connect(audio.destination);
+    audioSources.add(source);
+    source.onended = () => audioSources.delete(source);
+    if (!audioStarted || nextAudioTime < now) {
+      nextAudioTime = now + 0.18;
+      audioStarted = true;
+    }
+    source.start(nextAudioTime);
+    nextAudioTime += buffer.duration;
+  }
+  function show({state, phase, detail, stack}) {
+    status.dataset.state = state;
+    status.dataset.phase = phase;
+    status.textContent = detail;
+    status.title = state === 'error' ? stack || detail : '';
+    if (state === 'error') console.error(stack || detail);
+  }
+  try {
+    if (!crossOriginIsolated) throw new Error('Open this page through serve.py to enable shared WebAssembly memory.');
+    if (!canvas.transferControlToOffscreen) throw new Error('This browser does not support OffscreenCanvas transfer.');
+    const configResponse = await fetch('./assets/preview-config.json');
+    const config = configResponse.ok ? await configResponse.json() : {};
+    if (config.portrait) {
+      canvas.width = 450;
+      canvas.height = 800;
+      canvas.classList.add('portrait');
+    }
+    const offscreen = canvas.transferControlToOffscreen();
+    const workerUrl = new URL('./runtime/game_worker.mjs', import.meta.url);
+    if (new URL(location.href).searchParams.has('sample')) workerUrl.searchParams.set('sample', '1');
+    if (new URL(location.href).searchParams.get('gc') === 'off') workerUrl.searchParams.set('gc', 'off');
+    if (new URL(location.href).searchParams.get('jobs') === 'apk') workerUrl.searchParams.set('jobs', 'apk');
+    if (new URL(location.href).searchParams.has('frames')) workerUrl.searchParams.set('frames', '1');
+    const worker = new Worker(workerUrl, {type: 'module'});
+    let pointer;
+    for (const [type, action] of [['pointerdown', 0], ['pointerup', 1], ['pointermove', 2], ['pointercancel', 3]]) {
+      canvas.addEventListener(type, event => {
+        if (action === 0) {
+          if (pointer !== undefined || event.button !== 0) return;
+          pointer = event.pointerId;
+          canvas.setPointerCapture(pointer);
+        }
+        if (pointer !== event.pointerId) return;
+        const rect = canvas.getBoundingClientRect();
+        worker.postMessage({touch: {action, major: Math.max(event.width, event.height),
+          minor: Math.min(event.width, event.height), x: (event.clientX - rect.left) * canvas.width / rect.width,
+          y: (event.clientY - rect.top) * canvas.height / rect.height}});
+        if (action === 1 || action === 3) pointer = undefined;
+      });
+    }
+    worker.addEventListener('message', ({data}) => {
+      if (data.pcm) playPcm(data);
+      else if ('busy' in data) document.querySelector('#unity-loading').hidden = !data.busy;
+      else if (data.trace) console.info('[guest]', data.trace);
+      else if (data.presented) {
+        const {width, height, count} = data.presented;
+        status.dataset.windowSwap = `${width}x${height}`;
+        status.dataset.swaps = count;
+        if (data.presented.samples) status.dataset.samples = JSON.stringify(data.presented);
+      }
+      else if (data.audioError || data.shaderError) console.error(data.audioError ?? `[WebGL shader] ${data.shaderError}`);
+      else if (data.nativeLog) console[data.nativeLog.level](data.nativeLog.message);
+      else if (!handleThreadRequest(data, error => {
+        status.dataset.threadError ||= String(error);
+        console.error(error);
+      }, playPcm, jniReflection => worker.postMessage({jniReflection}))) show(data);
+    });
+    worker.addEventListener('error', event => show({
+      state: 'error', phase: 'worker', detail: event.message || 'The Unity worker failed to load.',
+    }));
+    worker.addEventListener('messageerror', () => show({
+      state: 'error', phase: 'worker', detail: 'Could not decode a message from the Unity worker.',
+    }));
+    worker.postMessage({canvas: offscreen}, [offscreen]);
+  } catch (error) {
+    show({state: 'error', phase: 'startup', detail: error.message, stack: error.stack});
+  }
+</script>
+</html>

@@ -27,7 +27,7 @@ python ../UnityWasmDemo/AndwasmBuild/package_arm64_releases.py --portrait 01_exa
 - Web 发布包不等于微信或抖音小游戏包。平台加载、线程和 SDK 需要分别适配。验收以目标环境进入可交互场景为准，不能只看 Unity 首帧。
 - APK-only 支持不保证每款游戏都可运行。额外原生库、Android 专用 SDK、图形格式和运行时生成的间接调用目标都可能需要适配。
 
-# 参考项目
+## 参考项目
 
 | 项目 | 与本项目的关系 |
 | --- | --- |

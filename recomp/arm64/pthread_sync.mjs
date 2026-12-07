@@ -10,9 +10,11 @@ const SEM_MAX = 0x3fffffff;
 const intArg = arg => Number(BigInt.asIntN(32, arg));
 const valid = ptr => ptr > 0n && (ptr & 3n) === 0n;
 const validClock = clock => clock === REALTIME || clock === MONOTONIC;
+const after = (value, next) => value instanceof Promise ? value.then(next) : next(value);
 
 // Bind once per guest worker. Every word view must address the same shared guest memory.
-export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonicNs, onBlocked}) {
+export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonicNs, onBlocked, canBlock = true,
+  waitAsync, notify = Atomics.notify}) {
   if (!Number.isInteger(threadId) || threadId < 1 || threadId > OWNER_MASK)
     throw new RangeError('invalid guest pthread id');
 
@@ -31,22 +33,32 @@ export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonic
     const limit = checkAbort ? 250 : clock === REALTIME ? 1000 : 0x7fffffff;
     const begin = onBlocked ? performance.now() : 0;
     let reported = false;
-    for (;;) {
-      checkAbort?.(); // A worker may fail while this one cannot receive messages.
-      if (onBlocked && !reported && performance.now() - begin > 1000) {
-        onBlocked(expected);
-        reported = true;
+    function step() {
+      for (;;) {
+        checkAbort?.();
+        if (onBlocked && !reported && performance.now() - begin > 1000) {
+          onBlocked(expected);
+          reported = true;
+        }
+        let ms = checkAbort ? limit : Infinity, expired = false;
+        if (deadline !== undefined) {
+          const now = clock === REALTIME ? BigInt(Date.now()) * 1000000n : monotonicNs();
+          const remaining = deadline - now;
+          expired = remaining <= 0n;
+          ms = expired ? 0 : Math.min(Number(remaining) / 1e6, limit);
+        }
+        if (!canBlock) {
+          if (Atomics.load(cell, 0) !== expected) return true;
+          if (expired) return false;
+          throw new Error('guest synchronization requires a worker that can run concurrently');
+        }
+        const result = (waitAsync ?? Atomics.wait)(cell, 0, expected, ms);
+        if (result instanceof Promise) return result.then(status => status !== 'timed-out' || (!expired && step()));
+        if (result !== 'timed-out') return true;
+        if (expired) return false;
       }
-      let ms = checkAbort ? limit : Infinity, expired = false;
-      if (deadline !== undefined) {
-        const now = clock === REALTIME ? BigInt(Date.now()) * 1000000n : monotonicNs();
-        const remaining = deadline - now;
-        expired = remaining <= 0n;
-        ms = expired ? 0 : Math.min(Number(remaining) / 1e6, limit);
-      }
-      if (Atomics.wait(cell, 0, expected, ms) !== 'timed-out') return true;
-      if (expired) return false;
     }
+    return step();
   }
 
   function attrInit(ptr, low, high = 0) {
@@ -87,34 +99,39 @@ export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonic
     if (typeof type === 'bigint') return type;
     const owner = word(ptr + 4n);
     let deadline;
-    for (;;) {
-      const current = Atomics.load(owner, 0);
-      if (current === CONTENDED) return EINVAL; // Destroyed, no owner.
-      if (current === 0) {
-        if (Atomics.compareExchange(owner, 0, 0, threadId) === 0) return OK;
-        continue;
-      }
-      if ((current & OWNER_MASK) === threadId) {
-        if (type === RECURSIVE) {
-          const extra = word(ptr + 8n);
-          if (Atomics.load(extra, 0) === 0x7ff) return EAGAIN;
-          Atomics.add(extra, 0, 1);
-          return OK;
+    function step() {
+      for (;;) {
+        const current = Atomics.load(owner, 0);
+        if (current === CONTENDED) return EINVAL; // Destroyed, no owner.
+        if (current === 0) {
+          if (Atomics.compareExchange(owner, 0, 0, threadId) === 0) return OK;
+          continue;
+        }
+        if ((current & OWNER_MASK) === threadId) {
+          if (type === RECURSIVE) {
+            const extra = word(ptr + 8n);
+            if (Atomics.load(extra, 0) === 0x7ff) return EAGAIN;
+            Atomics.add(extra, 0, 1);
+            return OK;
+          }
+          if (tryOnly) return EBUSY;
+          if (type === ERRORCHECK || !abstime) return EDEADLK;
         }
         if (tryOnly) return EBUSY;
-        if (type === ERRORCHECK || !abstime) return EDEADLK;
+        if (abstime && deadline === undefined) {
+          deadline = timespec(abstime);
+          if (deadline === undefined) return EINVAL;
+          if (deadline < 0n) return ETIMEDOUT;
+        }
+        const expected = current | CONTENDED;
+        if (expected !== current && Atomics.compareExchange(owner, 0, current, expected) !== current)
+          continue;
+        const ready = wait(owner, expected, deadline, clock);
+        if (ready instanceof Promise) return ready.then(ok => ok ? step() : ETIMEDOUT);
+        if (!ready) return ETIMEDOUT;
       }
-      if (tryOnly) return EBUSY;
-      if (abstime && deadline === undefined) {
-        deadline = timespec(abstime);
-        if (deadline === undefined) return EINVAL;
-        if (deadline < 0n) return ETIMEDOUT;
-      }
-      const expected = current | CONTENDED;
-      if (expected !== current && Atomics.compareExchange(owner, 0, current, expected) !== current)
-        continue;
-      if (!wait(owner, expected, deadline, clock)) return ETIMEDOUT;
     }
+    return step();
   }
 
   function mutexUnlock(ptr) {
@@ -131,7 +148,7 @@ export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonic
       }
     }
     // Wake all on contention: a timed waiter cannot strand other sleepers.
-    if (Atomics.exchange(owner, 0, 0) < 0) Atomics.notify(owner, 0);
+    if (Atomics.exchange(owner, 0, 0) < 0) notify(owner, 0);
     return OK;
   }
 
@@ -150,18 +167,21 @@ export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonic
       if (count === 0x7fffffff) return EAGAIN;
       if (Atomics.compareExchange(waiters, 0, count, count + 1) === count) break;
     }
-    let released = false, locked, awakened;
-    try {
-      const expected = Atomics.load(seq, 0);
-      const status = mutexUnlock(mutex);
-      if (status !== OK) return status;
-      released = true;
-      awakened = wait(seq, expected, deadline, clock ?? ((expected & COND_CLOCK) >> 1));
-    } finally {
+    const expected = Atomics.load(seq, 0);
+    const status = mutexUnlock(mutex);
+    if (status !== OK) {
       Atomics.sub(waiters, 0, 1);
-      if (released) locked = mutexLock(mutex);
+      return status;
     }
-    return locked !== OK ? locked : awakened ? OK : ETIMEDOUT;
+    const finish = awakened => {
+      Atomics.sub(waiters, 0, 1);
+      return after(mutexLock(mutex), locked => locked !== OK ? locked : awakened ? OK : ETIMEDOUT);
+    };
+    const fail = error => after(finish(false), () => { throw error; });
+    let ready;
+    try { ready = wait(seq, expected, deadline, clock ?? ((expected & COND_CLOCK) >> 1)); }
+    catch (error) { return fail(error); }
+    return ready instanceof Promise ? ready.then(finish, fail) : finish(ready);
   }
 
   function condPulse(ptr, count) {
@@ -171,7 +191,7 @@ export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonic
     if (waiters !== 0) {
       const seq = word(ptr);
       Atomics.add(seq, 0, 4); // Low bits are the shared and clock flags.
-      Atomics.notify(seq, 0, count);
+      notify(seq, 0, count);
     }
     return OK;
   }
@@ -187,24 +207,29 @@ export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonic
     if (!valid(ptr)) return semError(EINVAL);
     const cell = word(ptr);
     let deadline;
-    for (;;) {
-      const state = Atomics.load(cell, 0), count = state >> 1;
-      if (count < -1) return semError(EINVAL);
-      if (count > 0) {
-        if (Atomics.compareExchange(cell, 0, state, state - 2) === state) return OK;
-        continue;
+    function step() {
+      for (;;) {
+        const state = Atomics.load(cell, 0), count = state >> 1;
+        if (count < -1) return semError(EINVAL);
+        if (count > 0) {
+          if (Atomics.compareExchange(cell, 0, state, state - 2) === state) return OK;
+          continue;
+        }
+        if (tryOnly) return semError(EAGAIN);
+        if (abstime !== undefined && deadline === undefined) {
+          deadline = timespec(abstime);
+          if (deadline === undefined) return semError(EINVAL);
+          if (deadline < 0n) return semError(ETIMEDOUT);
+        }
+        const expected = -2 | (state & 1);
+        if (state !== expected && Atomics.compareExchange(cell, 0, state, expected) !== state)
+          continue;
+        const ready = wait(cell, expected, deadline, clock);
+        if (ready instanceof Promise) return ready.then(ok => ok ? step() : semError(ETIMEDOUT));
+        if (!ready) return semError(ETIMEDOUT);
       }
-      if (tryOnly) return semError(EAGAIN);
-      if (abstime !== undefined && deadline === undefined) {
-        deadline = timespec(abstime);
-        if (deadline === undefined) return semError(EINVAL);
-        if (deadline < 0n) return semError(ETIMEDOUT);
-      }
-      const expected = -2 | (state & 1);
-      if (state !== expected && Atomics.compareExchange(cell, 0, state, expected) !== state)
-        continue;
-      if (!wait(cell, expected, deadline, clock)) return semError(ETIMEDOUT);
     }
+    return step();
   }
 
   return {
@@ -302,7 +327,7 @@ export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonic
       if (!valid(ptr)) return semError(EINVAL);
       const cell = word(ptr), old = Atomics.exchange(cell, 0, -4);
       if (old >> 1 < -1) return semError(EINVAL);
-      if (old < 0) Atomics.notify(cell, 0);
+      if (old < 0) notify(cell, 0);
       return OK;
     },
     sem_post(ptr) {
@@ -314,7 +339,7 @@ export function makePthreadSync({word, threadId, setErrno, checkAbort, monotonic
         if (count === SEM_MAX) return semError(EOVERFLOW);
         const next = count < 0 ? 2 | (state & 1) : state + 2;
         if (Atomics.compareExchange(cell, 0, state, next) !== state) continue;
-        if (count < 0) Atomics.notify(cell, 0);
+        if (count < 0) notify(cell, 0);
         return OK;
       }
     },

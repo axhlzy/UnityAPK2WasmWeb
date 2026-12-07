@@ -1,7 +1,10 @@
 // The guest heap starts at a fixed linear-memory offset. All instances use
-// the same allocator lock and free list, including cross-thread frees.
+// the same allocator lock and size-bucketed free lists, including cross-thread frees.
+export const sharedHeapControlBytes = (8 + 32) * 4;
+
 export function sharedHeap(memory, origin, controls, guestBase) {
-  const lock = 0, bump = 1, freeHead = 2;
+  const lock = 0, bump = 1, bins = 8;
+  const firstBin = bytes => bins + 31 - Math.clz32(bytes);
   const uint = i => Atomics.load(controls, i) >>> 0;
   const set = (i, n) => Atomics.store(controls, i, n);
   const exclusive = fn => {
@@ -10,7 +13,9 @@ export function sharedHeap(memory, origin, controls, guestBase) {
     try { return fn(); }
     finally { set(lock, 0); Atomics.notify(controls, lock, 1); }
   };
-  const header = offset => new DataView(memory.buffer, origin + offset - 16, 16);
+  const words = () => new Uint32Array(memory.buffer, origin);
+  // Four words precede an allocation: size, live flag, next free offset, padding.
+  const header = offset => (offset >>> 2) - 4;
   const extend = (size, alignment, prefix) => {
     const high = uint(bump);
     const ptr = Math.ceil((high + prefix) / alignment) * alignment;
@@ -18,8 +23,17 @@ export function sharedHeap(memory, origin, controls, guestBase) {
     if (origin + end > 0xffffffff) return 0;
     const missing = origin + end - memory.buffer.byteLength;
     if (missing > 0) {
-      try { memory.grow(Math.ceil(missing / 65536)); }
-      catch (err) { if (err instanceof RangeError) return 0; throw err; }
+      const required = Math.ceil(missing / 65536);
+      const length = memory.buffer.byteLength / 65536;
+      const batch = Math.min(65536 - length, Math.max(required, 128));
+      try {
+        memory.grow(batch);
+      } catch (err) {
+        if (!(err instanceof RangeError)) throw err;
+        if (batch === required) return 0;
+        try { memory.grow(required); }
+        catch (retry) { if (retry instanceof RangeError) return 0; throw retry; }
+      }
     }
     set(bump, end);
     return ptr;
@@ -28,8 +42,8 @@ export function sharedHeap(memory, origin, controls, guestBase) {
   const capacity = ptr => {
     const offset = offsetOf(ptr);
     if (offset < 16 || offset >= uint(bump) || offset % 16) return undefined;
-    const h = header(offset);
-    return h.getUint32(4, true) === 1 ? BigInt(h.getUint32(0, true)) : undefined;
+    const h = header(offset), data = words();
+    return data[h + 1] === 1 ? BigInt(data[h]) : undefined;
   };
   return {
     reserve(size, alignment) {
@@ -37,22 +51,27 @@ export function sharedHeap(memory, origin, controls, guestBase) {
       const bytes = Math.ceil(Number(size || 1n) / 16) * 16;
       const align = Number(alignment);
       return exclusive(() => {
-        let prev = 0;
-        let ptr = uint(freeHead);
-        for (; ptr; prev = ptr, ptr = header(ptr).getUint32(8, true)) {
-          const h = header(ptr);
-          if (h.getUint32(0, true) < bytes || ptr % align) continue;
-          const next = h.getUint32(8, true);
-          if (prev) header(prev).setUint32(8, next, true);
-          else set(freeHead, next);
-          h.setUint32(4, 1, true);
-          return guestBase + BigInt(ptr);
+        let data = words();
+        for (let bin = firstBin(bytes); bin < bins + 32; ++bin) {
+          let prev = 0;
+          for (let ptr = uint(bin); ptr;) {
+            const h = header(ptr), next = data[h + 2];
+            if (data[h] >= bytes && ptr % align === 0) {
+              if (prev) data[header(prev) + 2] = next;
+              else set(bin, next);
+              data[h + 1] = 1;
+              return guestBase + BigInt(ptr);
+            }
+            prev = ptr;
+            ptr = next;
+          }
         }
-        ptr = extend(bytes, align, 16);
+        const ptr = extend(bytes, align, 16);
         if (!ptr) return 0n;
         const h = header(ptr);
-        h.setUint32(0, bytes, true);
-        h.setUint32(4, 1, true);
+        if (h + 1 >= data.length) data = words();
+        data[h] = bytes;
+        data[h + 1] = 1;
         return guestBase + BigInt(ptr);
       });
     },
@@ -65,10 +84,11 @@ export function sharedHeap(memory, origin, controls, guestBase) {
       if (!ptr) return 0n;
       return exclusive(() => {
         if (capacity(ptr) === undefined) throw new Error(`invalid guest free at 0x${ptr.toString(16)}`);
-        const offset = offsetOf(ptr), h = header(offset);
-        h.setUint32(4, 0, true);
-        h.setUint32(8, uint(freeHead), true);
-        set(freeHead, offset);
+        const offset = offsetOf(ptr), h = header(offset), data = words();
+        const bin = firstBin(data[h]);
+        data[h + 1] = 0;
+        data[h + 2] = uint(bin);
+        set(bin, offset);
         return 0n;
       });
     },

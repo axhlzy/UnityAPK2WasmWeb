@@ -1,0 +1,35 @@
+APK compatibility report: F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\17_com.AtomEntertainment.DoggyRun\arm64\apk-compatibility.json
+libunity.so: 11643 relocated code pointers
+libil2cpp.so: 89574 relocated code pointers
+Compiling 115 AArch64 Wasm partitions with 6 workers
+Linking AArch64 Wasm partitions
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\17_com.AtomEntertainment.DoggyRun\arm64\libunity-player-threaded.wasm.br: 559,497,400 -> 62,512,438 bytes (verified)
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\17_com.AtomEntertainment.DoggyRun\arm64\libunity-player-threaded.img.br: 49,270,128 -> 13,794,723 bytes (verified)
+Packaged apk-web-projects\17_com.AtomEntertainment.DoggyRun\release
+Checked apk-web-projects\17_com.AtomEntertainment.DoggyRun\release
+  DEFLATED   4909620  assets/bin/Data/Managed/Metadata/global-metadata.dat
+  DEFLATED    337563  assets/bin/Data/Managed/Resources/mscorlib.dll-resources.dat
+  DEFLATED      1605  assets/bin/Data/Managed/etc/mono/2.0/Browsers/Compat.browser
+  DEFLATED     60575  assets/bin/Data/Managed/etc/mono/2.0/DefaultWsdlHelpGenerator.aspx
+  DEFLATED     29116  assets/bin/Data/Managed/etc/mono/2.0/machine.config
+  DEFLATED      2622  assets/bin/Data/Managed/etc/mono/2.0/settings.map
+  DEFLATED     11686  assets/bin/Data/Managed/etc/mono/2.0/web.config
+  DEFLATED      1605  assets/bin/Data/Managed/etc/mono/4.0/Browsers/Compat.browser
+  DEFLATED     60575  assets/bin/Data/Managed/etc/mono/4.0/DefaultWsdlHelpGenerator.aspx
+  DEFLATED     33648  assets/bin/Data/Managed/etc/mono/4.0/machine.config
+  DEFLATED      2622  assets/bin/Data/Managed/etc/mono/4.0/settings.map
+  DEFLATED     18848  assets/bin/Data/Managed/etc/mono/4.0/web.config
+  DEFLATED      1605  assets/bin/Data/Managed/etc/mono/4.5/Browsers/Compat.browser
+  DEFLATED     60575  assets/bin/Data/Managed/etc/mono/4.5/DefaultWsdlHelpGenerator.aspx
+  DEFLATED     34106  assets/bin/Data/Managed/etc/mono/4.5/machine.config
+  DEFLATED      2622  assets/bin/Data/Managed/etc/mono/4.5/settings.map
+  DEFLATED     18857  assets/bin/Data/Managed/etc/mono/4.5/web.config
+  DEFLATED    311984  assets/bin/Data/Managed/etc/mono/browscap.ini
+  DEFLATED      3276  assets/bin/Data/Managed/etc/mono/config
+  DEFLATED     25817  assets/bin/Data/Managed/etc/mono/mconfig/config.xml
+  DEFLATED      1987  assets/bin/Data/RuntimeInitializeOnLoads.json
+  DEFLATED      3607  assets/bin/Data/ScriptingAssemblies.json
+  DEFLATED       156  assets/bin/Data/boot.config
+  STORED    67522824  assets/bin/Data/data.unity3d
+  STORED     2326464  assets/bin/Data/sharedassets0.resource
+  DEFLATED   4236752  assets/bin/Data/unity default resources

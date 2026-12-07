@@ -1,5 +1,5 @@
 // EGL display/config/surface handles belong to the guest; the canvas remains browser-owned.
-export function createEgl({windows, view, text, proc, onPresent, sharedFences}) {
+export function createEgl({windows, view, text, proc, onPresent, presentEvery = 60, sharedFences}) {
   const display = 1n, config = 2n;
   const surfaces = new Map(), contexts = new Map(), fences = new Map();
   let next = 3n, current = 0n, draw = 0n, read = 0n, error = 0x3000n;
@@ -207,7 +207,7 @@ export function createEgl({windows, view, text, proc, onPresent, sharedFences}) 
       const surface = surfaces.get(id);
       if (!surface.pbuffer && onPresent) {
         const count = surface.presentCount = (surface.presentCount ?? 0) + 1;
-        if (count === 1 || count === 8 || count % 60 === 0)
+        if (count === 1 || count === 8 || count % presentEvery === 0)
           onPresent(gl, count);
       }
       return 1n;

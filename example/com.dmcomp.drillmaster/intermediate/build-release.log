@@ -1,0 +1,18 @@
+APK compatibility report: F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\15_com.dmcomp.drillmaster\arm64\apk-compatibility.json
+libunity.so: 7467 relocated code pointers
+libil2cpp.so: 73270 relocated code pointers
+Compiling 91 AArch64 Wasm partitions with 6 workers
+Linking AArch64 Wasm partitions
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\15_com.dmcomp.drillmaster\arm64\libunity-player-threaded.wasm.br: 442,649,587 -> 47,194,504 bytes (verified)
+F:\Users\Administrator\Desktop\testTrasnslate\apk-web-projects\15_com.dmcomp.drillmaster\arm64\libunity-player-threaded.img.br: 39,923,056 -> 10,922,854 bytes (verified)
+Packaged apk-web-projects\15_com.dmcomp.drillmaster\release
+Checked apk-web-projects\15_com.dmcomp.drillmaster\release
+  DEFLATED   3629936  assets/bin/Data/Managed/Metadata/global-metadata.dat
+  DEFLATED    337563  assets/bin/Data/Managed/Resources/mscorlib.dll-resources.dat
+  STORED          12  assets/bin/Data/RuntimeInitializeOnLoads.json
+  DEFLATED      2515  assets/bin/Data/ScriptingAssemblies.json
+  DEFLATED       171  assets/bin/Data/boot.config
+  STORED     3755215  assets/bin/Data/data.unity3d
+  STORED      174880  assets/bin/Data/sharedassets0.resource
+  DEFLATED   1121184  assets/bin/Data/unity default resources
+  STORED          36  assets/bin/Data/unity_app_guid
